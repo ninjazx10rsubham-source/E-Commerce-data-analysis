@@ -1,14 +1,15 @@
 /**
- * Local Relational Database Engine (IndexedDB + In-Memory Cache)
- * Implements all 9 Olist Brazilian E-Commerce tables with PK/FK schema metadata,
- * referential integrity checks, reactive change notifications, and JSON/CSV export.
+ * Local Relational Database Engine (SQL-File Driven + IndexedDB Persistence)
+ * Initializes schema & data directly from sql/01_schema.sql & sql/02_seed_data.sql
+ * via OlistSQL, persists tables/views in IndexedDB, and tracks live SQL history.
  */
 
 window.OlistDB = (function () {
   const DB_NAME = 'OlistEcommerceDB';
-  const DB_VERSION = 2;
-  const CUSTOM_STORE = '_custom_tables';
+  const DB_VERSION = 3;
+  const STATE_STORE = '_db_state';
   const BASE_TABLE_NAMES = [
+    'geolocation',
     'customers',
     'sellers',
     'product_category_translation',
@@ -16,12 +17,10 @@ window.OlistDB = (function () {
     'orders',
     'order_items',
     'order_payments',
-    'order_reviews',
-    'geolocation'
+    'order_reviews'
   ];
-  let TABLE_NAMES = [...BASE_TABLE_NAMES];
 
-  const SCHEMA = {
+  const DEFAULT_SCHEMA = {
     customers: {
       label: 'customers',
       pk: ['customer_id'],
@@ -76,8 +75,11 @@ window.OlistDB = (function () {
         { name: 'product_height_cm', type: 'number' },
         { name: 'product_width_cm', type: 'number' },
         { name: 'title', type: 'string' },
+        { name: 'description', type: 'string' },
         { name: 'price_brl', type: 'number' },
-        { name: 'stock_qty', type: 'number' }
+        { name: 'stock_qty', type: 'number' },
+        { name: 'emoji', type: 'string' },
+        { name: 'default_seller_id', type: 'string' }
       ],
       description: 'Product catalog with physical dimensions, weights, and category FK.'
     },
@@ -159,12 +161,25 @@ window.OlistDB = (function () {
     }
   };
 
-  let idb = null;
+  let SCHEMA = {};
+  let TABLE_NAMES = [];
   let memoryTables = {};
-  let storageMode = 'IndexedDB';
+  let views = {};
+  let sqlLog = [];
+  let fkChecksEnabled = true;
+  let activeDatabase = 'olist_ecommerce';
+  let idb = null;
+  let storageMode = 'IndexedDB (Local)';
+  let dataSourceMode = 'SQL Files';
+  let batchSuspended = false;
   const listeners = new Set();
 
+  function cloneSchema(src) {
+    return JSON.parse(JSON.stringify(src));
+  }
+
   function notify(eventDetail) {
+    if (batchSuspended) return;
     listeners.forEach((fn) => {
       try {
         fn(eventDetail);
@@ -179,8 +194,23 @@ window.OlistDB = (function () {
     return () => listeners.delete(fn);
   }
 
+  function recordSQL(sql, summary = '') {
+    const trimmed = String(sql || '').trim();
+    if (!trimmed) return;
+    sqlLog.unshift({
+      timestamp: new Date().toISOString().replace('T', ' ').slice(0, 19),
+      sql: trimmed,
+      summary
+    });
+    if (sqlLog.length > 250) sqlLog.length = 250;
+  }
+
+  function getSQLLog() {
+    return [...sqlLog];
+  }
+
   function getRowKey(tableName, row) {
-    const pkCols = SCHEMA[tableName].pk;
+    const pkCols = (SCHEMA[tableName] && SCHEMA[tableName].pk) || [];
     return pkCols.map((col) => String(row[col] ?? '')).join('::');
   }
 
@@ -193,13 +223,8 @@ window.OlistDB = (function () {
       const req = indexedDB.open(DB_NAME, DB_VERSION);
       req.onupgradeneeded = (e) => {
         const db = e.target.result;
-        BASE_TABLE_NAMES.forEach((t) => {
-          if (!db.objectStoreNames.contains(t)) {
-            db.createObjectStore(t, { keyPath: '_pk' });
-          }
-        });
-        if (!db.objectStoreNames.contains(CUSTOM_STORE)) {
-          db.createObjectStore(CUSTOM_STORE, { keyPath: 'tableName' });
+        if (!db.objectStoreNames.contains(STATE_STORE)) {
+          db.createObjectStore(STATE_STORE, { keyPath: 'id' });
         }
       };
       req.onsuccess = (e) => resolve(e.target.result);
@@ -207,123 +232,124 @@ window.OlistDB = (function () {
     });
   }
 
-  function readAllFromStore(storeName) {
+  function persistSnapshotToIDB() {
+    if (!idb || batchSuspended) return Promise.resolve();
     return new Promise((resolve, reject) => {
-      const tx = idb.transaction(storeName, 'readonly');
-      const store = tx.objectStore(storeName);
-      const req = store.getAll();
-      req.onsuccess = () => {
-        const rows = (req.result || []).map((r) => {
-          const copy = { ...r };
-          delete copy._pk;
-          return copy;
-        });
-        resolve(rows);
-      };
-      req.onerror = () => reject(req.error);
-    });
-  }
-
-  function writeTableToStore(tableName, rows) {
-    if (!idb) return Promise.resolve();
-    if (!BASE_TABLE_NAMES.includes(tableName)) {
-      return new Promise((resolve, reject) => {
-        const tx = idb.transaction(CUSTOM_STORE, 'readwrite');
-        tx.objectStore(CUSTOM_STORE).put({
-          tableName,
-          schema: SCHEMA[tableName],
-          rows
-        });
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => reject(tx.error);
-      });
-    }
-    return new Promise((resolve, reject) => {
-      const tx = idb.transaction(tableName, 'readwrite');
-      const store = tx.objectStore(tableName);
-      store.clear();
-      rows.forEach((row, idx) => {
-        const key = getRowKey(tableName, row) || `row_${idx}`;
-        store.put({ ...row, _pk: key });
+      const tx = idb.transaction(STATE_STORE, 'readwrite');
+      tx.objectStore(STATE_STORE).put({
+        id: 'current',
+        activeDatabase,
+        dataSourceMode,
+        schema: SCHEMA,
+        tableNames: TABLE_NAMES,
+        tables: memoryTables,
+        views,
+        sqlLog: sqlLog.slice(0, 100)
       });
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
   }
 
-  function readCustomTablesFromIDB() {
-    if (!idb || !idb.objectStoreNames.contains(CUSTOM_STORE)) return Promise.resolve([]);
+  function readSnapshotFromIDB() {
+    if (!idb) return Promise.resolve(null);
     return new Promise((resolve, reject) => {
-      const tx = idb.transaction(CUSTOM_STORE, 'readonly');
-      const req = tx.objectStore(CUSTOM_STORE).getAll();
-      req.onsuccess = () => resolve(req.result || []);
+      const tx = idb.transaction(STATE_STORE, 'readonly');
+      const req = tx.objectStore(STATE_STORE).get('current');
+      req.onsuccess = () => resolve(req.result || null);
       req.onerror = () => reject(req.error);
     });
+  }
+
+  async function runBatch(fn) {
+    batchSuspended = true;
+    try {
+      return await fn();
+    } finally {
+      batchSuspended = false;
+      await persistSnapshotToIDB();
+      notify({ type: 'batch' });
+    }
+  }
+
+  async function loadFromSQLFiles(emit = true) {
+    if (typeof fetch !== 'function' || !window.OlistSQL) {
+      throw new Error('SQL file fetch unavailable');
+    }
+
+    const [schemaRes, seedRes] = await Promise.all([
+      fetch('sql/01_schema.sql', { cache: 'no-store' }),
+      fetch('sql/02_seed_data.sql', { cache: 'no-store' })
+    ]);
+
+    if (!schemaRes.ok || !seedRes.ok) {
+      throw new Error('Could not fetch sql/01_schema.sql or sql/02_seed_data.sql');
+    }
+
+    const schemaSql = await schemaRes.text();
+    const seedSql = await seedRes.text();
+
+    await runBatch(async () => {
+      SCHEMA = {};
+      TABLE_NAMES = [];
+      memoryTables = {};
+      views = {};
+      sqlLog = [];
+      fkChecksEnabled = true;
+
+      await window.OlistSQL.execute(schemaSql, { skipLog: true });
+      await window.OlistSQL.execute(seedSql, { skipLog: true });
+      dataSourceMode = 'SQL Files (sql/01_schema.sql + sql/02_seed_data.sql)';
+      recordSQL('-- Initialized database from sql/01_schema.sql & sql/02_seed_data.sql', 'Bootstrapped from .sql files');
+    });
+
+    if (emit) notify({ type: 'reset' });
+    return getStats();
+  }
+
+  function loadFallbackSeed() {
+    SCHEMA = cloneSchema(DEFAULT_SCHEMA);
+    TABLE_NAMES = [...BASE_TABLE_NAMES];
+    memoryTables = window.OlistSeed.generate();
+    views = {};
+    dataSourceMode = 'Local Fallback Seed (file:// mode)';
+    recordSQL('-- Loaded fallback Olist dataset (open via http:// or GitHub Pages to load sql/*.sql directly)', 'Fallback Seed');
+  }
+
+  async function resetToSeed(emit = true) {
+    try {
+      return await loadFromSQLFiles(emit);
+    } catch (err) {
+      console.warn('SQL file bootstrap fallback:', err.message);
+      loadFallbackSeed();
+      await persistSnapshotToIDB();
+      if (emit) notify({ type: 'reset' });
+      return getStats();
+    }
   }
 
   async function init() {
     try {
       idb = await openIndexedDB();
       storageMode = 'IndexedDB (Local)';
-      const loaded = {};
-      let totalRows = 0;
-
-      for (const name of BASE_TABLE_NAMES) {
-        const rows = await readAllFromStore(name);
-        loaded[name] = rows;
-        totalRows += rows.length;
-      }
-
-      if (totalRows === 0) {
-        await resetToSeed(false);
+      const saved = await readSnapshotFromIDB();
+      if (saved && saved.tables && Array.isArray(saved.tableNames) && saved.tableNames.length > 0) {
+        SCHEMA = saved.schema || cloneSchema(DEFAULT_SCHEMA);
+        TABLE_NAMES = saved.tableNames;
+        memoryTables = saved.tables;
+        views = saved.views || {};
+        sqlLog = saved.sqlLog || [];
+        activeDatabase = saved.activeDatabase || 'olist_ecommerce';
+        dataSourceMode = saved.dataSourceMode || 'IndexedDB Snapshot';
       } else {
-        memoryTables = loaded;
+        await resetToSeed(false);
       }
-
-      // Restore user-created SQL tables
-      const customEntries = await readCustomTablesFromIDB();
-      customEntries.forEach((entry) => {
-        if (entry.tableName && entry.schema) {
-          SCHEMA[entry.tableName] = entry.schema;
-          if (!TABLE_NAMES.includes(entry.tableName)) TABLE_NAMES.push(entry.tableName);
-          memoryTables[entry.tableName] = entry.rows || [];
-        }
-      });
     } catch (err) {
-      console.warn('IndexedDB unavailable, falling back to in-memory local store:', err);
+      console.warn('IndexedDB unavailable, using in-memory local store:', err);
       storageMode = 'Memory (Session Fallback)';
-      const seed = window.OlistSeed.generate();
-      memoryTables = seed;
+      await resetToSeed(false);
     }
     notify({ type: 'init' });
-    return getStats();
-  }
-
-  async function resetToSeed(emit = true) {
-    // Remove custom tables on full reset
-    TABLE_NAMES.forEach((t) => {
-      if (!BASE_TABLE_NAMES.includes(t)) {
-        delete SCHEMA[t];
-      }
-    });
-    TABLE_NAMES = [...BASE_TABLE_NAMES];
-
-    const seed = window.OlistSeed.generate();
-    memoryTables = seed;
-    if (idb) {
-      for (const name of BASE_TABLE_NAMES) {
-        await writeTableToStore(name, seed[name] || []);
-      }
-      if (idb.objectStoreNames.contains(CUSTOM_STORE)) {
-        await new Promise((resolve, reject) => {
-          const tx = idb.transaction(CUSTOM_STORE, 'readwrite');
-          tx.objectStore(CUSTOM_STORE).clear();
-          tx.oncomplete = () => resolve();
-          tx.onerror = () => reject(tx.error);
-        });
-      }
-    }
-    if (emit) notify({ type: 'reset' });
     return getStats();
   }
 
@@ -344,8 +370,52 @@ window.OlistDB = (function () {
     return [...TABLE_NAMES];
   }
 
+  function getViews() {
+    return { ...views };
+  }
+
+  function getView(viewName) {
+    return views[viewName] || null;
+  }
+
+  async function createView(viewName, selectSql) {
+    views[viewName] = selectSql;
+    await persistSnapshotToIDB();
+    notify({ type: 'create_view', view: viewName });
+  }
+
+  async function dropView(viewName) {
+    delete views[viewName];
+    await persistSnapshotToIDB();
+    notify({ type: 'drop_view', view: viewName });
+  }
+
   function getStorageMode() {
     return storageMode;
+  }
+
+  function getDataSourceMode() {
+    return dataSourceMode;
+  }
+
+  function setDataSourceMode(label) {
+    dataSourceMode = label;
+  }
+
+  function getActiveDatabase() {
+    return activeDatabase;
+  }
+
+  function setActiveDatabase(name) {
+    activeDatabase = name;
+  }
+
+  function setForeignKeyChecks(enabled) {
+    fkChecksEnabled = Boolean(enabled);
+  }
+
+  function getForeignKeyChecks() {
+    return fkChecksEnabled;
   }
 
   function getStats() {
@@ -355,14 +425,22 @@ window.OlistDB = (function () {
       counts[t] = (memoryTables[t] || []).length;
       total += counts[t];
     });
-    return { counts, totalRows: total, storageMode };
+    return {
+      counts,
+      totalRows: total,
+      tableCount: TABLE_NAMES.length,
+      viewCount: Object.keys(views).length,
+      storageMode,
+      dataSourceMode,
+      activeDatabase
+    };
   }
 
   function coerceRowTypes(tableName, row) {
     const schema = SCHEMA[tableName];
     const clean = { ...row };
     schema.columns.forEach((col) => {
-      if (clean[col.name] !== undefined && clean[col.name] !== '' && col.type === 'number') {
+      if (clean[col.name] !== undefined && clean[col.name] !== '' && clean[col.name] !== null && col.type === 'number') {
         const n = Number(clean[col.name]);
         if (!Number.isNaN(n)) clean[col.name] = n;
       }
@@ -371,10 +449,12 @@ window.OlistDB = (function () {
   }
 
   function validateForeignKeys(tableName, row) {
+    if (!fkChecksEnabled) return;
     const fks = SCHEMA[tableName].fks || [];
     for (const fk of fks) {
       const val = row[fk.column];
       if (val === undefined || val === null || val === '') continue;
+      if (!SCHEMA[fk.refTable]) continue;
       const refRows = getTable(fk.refTable);
       const exists = refRows.some((r) => String(r[fk.refColumn]) === String(val));
       if (!exists) {
@@ -385,7 +465,7 @@ window.OlistDB = (function () {
     }
   }
 
-  function validatePrimaryKeyUnique(tableName, row) {
+  function validatePrimaryKeyUnique(tableName, row, existingSet = null) {
     const pkCols = SCHEMA[tableName].pk;
     for (const col of pkCols) {
       if (row[col] === undefined || row[col] === null || String(row[col]).trim() === '') {
@@ -393,10 +473,19 @@ window.OlistDB = (function () {
       }
     }
     const newKey = getRowKey(tableName, row);
-    const duplicate = getTable(tableName).some((r) => getRowKey(tableName, r) === newKey);
+    const duplicate = existingSet
+      ? existingSet.has(newKey)
+      : getTable(tableName).some((r) => getRowKey(tableName, r) === newKey);
     if (duplicate) {
       throw new Error(`Primary Key violation: duplicate key (${newKey}) in "${tableName}"`);
     }
+    if (existingSet) existingSet.add(newKey);
+  }
+
+  function formatSqlVal(v) {
+    if (v === null || v === undefined || v === '') return 'NULL';
+    if (typeof v === 'number') return String(v);
+    return "'" + String(v).replace(/\\/g, '\\\\').replace(/'/g, "''") + "'";
   }
 
   async function insertRow(tableName, rawRow, options = {}) {
@@ -407,9 +496,38 @@ window.OlistDB = (function () {
       validateForeignKeys(tableName, row);
     }
     memoryTables[tableName] = [...getTable(tableName), row];
-    await writeTableToStore(tableName, memoryTables[tableName]);
+    if (!options.skipLog) {
+      const cols = Object.keys(row);
+      recordSQL(
+        `INSERT INTO ${tableName} (${cols.join(', ')}) VALUES (${cols.map((c) => formatSqlVal(row[c])).join(', ')});`,
+        `INSERT 1 row into ${tableName}`
+      );
+    }
+    await persistSnapshotToIDB();
     if (!options.silent) notify({ type: 'insert', table: tableName, row });
     return row;
+  }
+
+  async function insertRowsBatch(tableName, rawRows, options = {}) {
+    if (!SCHEMA[tableName]) throw new Error(`Unknown table "${tableName}"`);
+    const current = getTable(tableName);
+    const existingKeys = new Set(current.map((r) => getRowKey(tableName, r)));
+    const inserted = [];
+
+    for (const raw of rawRows) {
+      const row = coerceRowTypes(tableName, raw);
+      validatePrimaryKeyUnique(tableName, row, existingKeys);
+      if (!options.skipFKCheck) validateForeignKeys(tableName, row);
+      inserted.push(row);
+    }
+
+    memoryTables[tableName] = [...current, ...inserted];
+    if (!options.skipLog) {
+      recordSQL(`-- Batch INSERT (${inserted.length} rows) into ${tableName}`, `INSERT ${inserted.length} rows`);
+    }
+    await persistSnapshotToIDB();
+    if (!options.silent) notify({ type: 'insert', table: tableName, count: inserted.length });
+    return inserted.length;
   }
 
   async function updateRows(tableName, predicateFn, updaterFn, options = {}) {
@@ -425,7 +543,10 @@ window.OlistDB = (function () {
     });
     if (updatedCount > 0) {
       memoryTables[tableName] = nextRows;
-      await writeTableToStore(tableName, nextRows);
+      if (!options.skipLog) {
+        recordSQL(`-- UPDATE ${tableName} (${updatedCount} row(s) affected)`, `UPDATE ${tableName}`);
+      }
+      await persistSnapshotToIDB();
       if (!options.silent) notify({ type: 'update', table: tableName, count: updatedCount });
     }
     return updatedCount;
@@ -437,8 +558,7 @@ window.OlistDB = (function () {
     const toDelete = rows.filter(predicateFn);
     if (toDelete.length === 0) return 0;
 
-    // Check incoming foreign key references unless skipped
-    if (!options.skipFKCheck) {
+    if (!options.skipFKCheck && fkChecksEnabled) {
       for (const otherTable of TABLE_NAMES) {
         const fks = SCHEMA[otherTable].fks || [];
         for (const fk of fks) {
@@ -460,7 +580,10 @@ window.OlistDB = (function () {
 
     const remaining = rows.filter((r) => !predicateFn(r));
     memoryTables[tableName] = remaining;
-    await writeTableToStore(tableName, remaining);
+    if (!options.skipLog) {
+      recordSQL(`-- DELETE FROM ${tableName} (${toDelete.length} row(s) removed)`, `DELETE ${tableName}`);
+    }
+    await persistSnapshotToIDB();
     if (!options.silent) notify({ type: 'delete', table: tableName, count: toDelete.length });
     return toDelete.length;
   }
@@ -469,7 +592,9 @@ window.OlistDB = (function () {
     if (!SCHEMA[tableName]) throw new Error(`Unknown table "${tableName}"`);
     const coerced = rows.map((r) => coerceRowTypes(tableName, r));
     memoryTables[tableName] = coerced;
-    await writeTableToStore(tableName, coerced);
+    dataSourceMode = 'CSV / Custom Import';
+    recordSQL(`-- Replaced ${tableName} with ${coerced.length} rows`, `REPLACE ${tableName}`);
+    await persistSnapshotToIDB();
     notify({ type: 'replace', table: tableName, count: coerced.length });
     return coerced.length;
   }
@@ -488,36 +613,31 @@ window.OlistDB = (function () {
       pk: schemaDef.pk && schemaDef.pk.length > 0 ? schemaDef.pk : [schemaDef.columns[0].name],
       fks: schemaDef.fks || [],
       columns: schemaDef.columns,
-      description: schemaDef.description || 'User-created SQL table',
-      isCustom: true
+      description: schemaDef.description || (DEFAULT_SCHEMA[cleanName]?.description || 'SQL table'),
+      isCustom: !BASE_TABLE_NAMES.includes(cleanName)
     };
     TABLE_NAMES.push(cleanName);
     memoryTables[cleanName] = [];
-    await writeTableToStore(cleanName, []);
+    await persistSnapshotToIDB();
     notify({ type: 'create_table', table: cleanName });
     return true;
   }
 
-  async function dropTable(tableName, ifExists = false) {
+  async function dropTable(tableName, ifExists = false, allowAny = false) {
     const cleanName = tableName.trim();
     if (!SCHEMA[cleanName]) {
       if (ifExists) return false;
       throw new Error(`Unknown table "${cleanName}"`);
     }
-    if (BASE_TABLE_NAMES.includes(cleanName)) {
-      throw new Error(`Core Olist table "${cleanName}" is protected. You can drop any custom table created with CREATE TABLE.`);
+    if (!allowAny && fkChecksEnabled && BASE_TABLE_NAMES.includes(cleanName) && !SCHEMA[cleanName].isCustom) {
+      throw new Error(
+        `Core Olist table "${cleanName}" is protected while FOREIGN_KEY_CHECKS=1. Set FOREIGN_KEY_CHECKS=0 or drop custom tables.`
+      );
     }
     delete SCHEMA[cleanName];
     delete memoryTables[cleanName];
     TABLE_NAMES = TABLE_NAMES.filter((t) => t !== cleanName);
-    if (idb && idb.objectStoreNames.contains(CUSTOM_STORE)) {
-      await new Promise((resolve, reject) => {
-        const tx = idb.transaction(CUSTOM_STORE, 'readwrite');
-        tx.objectStore(CUSTOM_STORE).delete(cleanName);
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => reject(tx.error);
-      });
-    }
+    await persistSnapshotToIDB();
     notify({ type: 'drop_table', table: cleanName });
     return true;
   }
@@ -545,8 +665,10 @@ window.OlistDB = (function () {
     return JSON.stringify(
       {
         exportedAt: new Date().toISOString(),
-        schema: 'OlistBrazilianEcommerce',
-        tables: memoryTables
+        activeDatabase,
+        dataSourceMode,
+        tables: memoryTables,
+        views
       },
       null,
       2
@@ -556,19 +678,34 @@ window.OlistDB = (function () {
   return {
     init,
     resetToSeed,
+    loadFromSQLFiles,
+    runBatch,
     subscribe,
     getTable,
     getAllTables,
     getSchema,
     getTableNames,
+    getViews,
+    getView,
+    createView,
+    dropView,
     getStorageMode,
+    getDataSourceMode,
+    setDataSourceMode,
+    getActiveDatabase,
+    setActiveDatabase,
+    setForeignKeyChecks,
+    getForeignKeyChecks,
     getStats,
     insertRow,
+    insertRowsBatch,
     updateRows,
     deleteRows,
     replaceTable,
     createTable,
     dropTable,
+    recordSQL,
+    getSQLLog,
     exportTableCSV,
     exportDatabaseJSON
   };

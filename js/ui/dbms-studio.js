@@ -435,14 +435,27 @@ JOIN products p ON w.product_id = p.product_id;`
             </div>
           </div>
 
+          <div class="surface-card p-4">
+            <h3 class="text-sm font-bold text-slate-900 mb-1">Repo `.sql` Scripts</h3>
+            <p class="text-xs text-slate-500 mb-2.5">Load &amp; run the actual MySQL `.sql` files from <code class="font-mono">sql/</code></p>
+            <div class="grid grid-cols-1 gap-2">
+              <button onclick="DbmsUI.loadRepoSQLFile('sql/01_schema.sql')" class="w-full text-left px-3 py-2 rounded-xl border border-blue-200 bg-blue-50/50 hover:bg-blue-50 text-xs font-mono font-semibold text-blue-800 transition">
+                📄 Load sql/01_schema.sql
+              </button>
+              <button onclick="DbmsUI.loadRepoSQLFile('sql/03_analysis_queries.sql')" class="w-full text-left px-3 py-2 rounded-xl border border-blue-200 bg-blue-50/50 hover:bg-blue-50 text-xs font-mono font-semibold text-blue-800 transition">
+                📊 Load sql/03_analysis_queries.sql
+              </button>
+            </div>
+          </div>
+
           <div class="surface-card p-4 text-xs text-slate-600 space-y-1.5">
             <div class="font-bold text-slate-800">Supported SQL Grammar</div>
-            <p><code class="font-mono text-emerald-700">CREATE TABLE</code> / <code class="font-mono text-emerald-700">DROP TABLE</code> (with PK &amp; FK)</p>
-            <p><code class="font-mono text-emerald-700">SELECT</code> cols, aggregates (<code class="font-mono">COUNT, SUM, AVG, MIN, MAX</code>), <code class="font-mono">AS</code></p>
+            <p><code class="font-mono text-emerald-700">CREATE TABLE</code> / <code class="font-mono text-emerald-700">DROP TABLE</code> / <code class="font-mono text-emerald-700">CREATE VIEW</code></p>
+            <p><code class="font-mono text-emerald-700">WITH CTE</code>, <code class="font-mono text-emerald-700">SELECT</code>, aggregates (<code class="font-mono">COUNT(DISTINCT), SUM, AVG</code>), <code class="font-mono">CASE WHEN</code></p>
             <p><code class="font-mono text-emerald-700">INNER / LEFT JOIN</code> chained across Olist tables</p>
-            <p><code class="font-mono text-emerald-700">WHERE</code> (<code class="font-mono">=, !=, &gt;, &lt;, LIKE, IN, AND, OR</code>)</p>
-            <p><code class="font-mono text-emerald-700">GROUP BY</code>, <code class="font-mono">ORDER BY</code>, <code class="font-mono">LIMIT</code></p>
-            <p><code class="font-mono text-emerald-700">INSERT INTO</code>, <code class="font-mono">UPDATE</code>, <code class="font-mono">DELETE FROM</code>, <code class="font-mono">SHOW TABLES</code>, <code class="font-mono">DESCRIBE</code></p>
+            <p><code class="font-mono text-emerald-700">WHERE</code> (<code class="font-mono">=, !=, &gt;, &lt;, BETWEEN, LIKE, IN, AND, OR</code>)</p>
+            <p><code class="font-mono text-emerald-700">GROUP BY</code>, <code class="font-mono">ORDER BY</code>, <code class="font-mono">LIMIT</code>, <code class="font-mono">DATE_FORMAT</code>, <code class="font-mono">DATEDIFF</code></p>
+            <p><code class="font-mono text-emerald-700">INSERT INTO</code> (multi-row), <code class="font-mono">UPDATE</code>, <code class="font-mono">DELETE FROM</code></p>
           </div>
         </div>
 
@@ -526,10 +539,25 @@ JOIN products p ON w.product_id = p.product_id;`
 
   function renderImportView(container) {
     const stats = window.OlistDB.getStats();
+    const sqlHistory = window.OlistDB.getSQLLog ? window.OlistDB.getSQLLog() : [];
 
     container.innerHTML = `
       <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
-        <div class="lg:col-span-7 surface-card p-5 space-y-4">
+        <div class="lg:col-span-7 surface-card p-5 space-y-5">
+          <div class="p-4 rounded-2xl border border-blue-200 bg-blue-50/40 space-y-3">
+            <div>
+              <h3 class="text-base font-bold text-slate-900">Execute Any <code class="font-mono">.sql</code> File Directly</h3>
+              <p class="text-xs text-slate-600 mt-0.5">
+                Upload any <code class="font-mono">.sql</code> script (<code class="font-mono">01_schema.sql</code>, <code class="font-mono">02_seed_data.sql</code>, <code class="font-mono">03_analysis_queries.sql</code>, or your custom MySQL dump) to create tables, insert rows, and update the storefront &amp; analytics live.
+              </p>
+            </div>
+            <label class="flex flex-col items-center justify-center border-2 border-dashed border-blue-300 bg-white hover:bg-blue-50/50 rounded-xl p-5 cursor-pointer transition text-center">
+              <div class="text-2xl mb-1">📜</div>
+              <div class="text-xs font-semibold text-slate-800">Click to choose <code class="font-mono">.sql</code> file(s) to execute</div>
+              <input id="sql-file-input" type="file" accept=".sql" multiple class="hidden" />
+            </label>
+          </div>
+
           <div>
             <h3 class="text-base font-bold text-slate-900">Import Kaggle Olist Brazilian E-Commerce CSVs Locally</h3>
             <p class="text-xs text-slate-500 mt-1">
@@ -575,9 +603,11 @@ JOIN products p ON w.product_id = p.product_id;`
         </div>
 
         <div class="lg:col-span-5 surface-card p-5 space-y-4">
-          <h3 class="text-base font-bold text-slate-900">Database Persistence & Backup</h3>
+          <h3 class="text-base font-bold text-slate-900">SQL Source &amp; Database Backup</h3>
           <div class="p-3.5 rounded-xl bg-slate-50 border border-slate-200 text-xs space-y-1.5">
+            <div class="flex justify-between gap-2"><span>Data Source:</span><strong class="text-blue-700 text-right">${escapeHTML(stats.dataSourceMode || 'SQL Files')}</strong></div>
             <div class="flex justify-between"><span>Storage Engine:</span><strong class="text-emerald-700">${escapeHTML(stats.storageMode)}</strong></div>
+            <div class="flex justify-between"><span>Tables / Views:</span><strong>${stats.tableCount || 9} tables • ${stats.viewCount || 0} views</strong></div>
             <div class="flex justify-between"><span>Total Relational Rows:</span><strong>${stats.totalRows.toLocaleString()}</strong></div>
           </div>
 
@@ -585,13 +615,31 @@ JOIN products p ON w.product_id = p.product_id;`
             <button onclick="DbmsUI.exportMySQLDump()" class="w-full py-2.5 px-4 bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold rounded-xl transition">
               🐬 Export Live MySQL Database (.sql)
             </button>
+            <button onclick="DbmsUI.exportSQLHistory()" class="w-full py-2.5 px-4 border border-blue-300 bg-blue-50 hover:bg-blue-100 text-blue-800 text-xs font-semibold rounded-xl transition">
+              📜 Download Live SQL Audit Log (${sqlHistory.length} queries)
+            </button>
             <button onclick="DbmsUI.exportDatabaseJSON()" class="w-full py-2.5 px-4 border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold rounded-xl transition">
               ⬇ Export Entire Database Snapshot (.json)
             </button>
             <button onclick="DbmsUI.confirmResetSeed()" class="w-full py-2.5 px-4 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 text-xs font-semibold rounded-xl transition">
-              ↺ Reset to Preloaded Olist Sample Dataset
+              ↺ Reload from sql/01_schema.sql + sql/02_seed_data.sql
             </button>
           </div>
+
+          ${
+            sqlHistory.length > 0
+              ? `<div class="p-3 rounded-xl bg-slate-900 text-slate-200 text-[11px] font-mono space-y-1.5 max-h-44 overflow-y-auto">
+                  <div class="text-emerald-400 font-bold">Recent Executed SQL Statements</div>
+                  ${sqlHistory
+                    .slice(0, 10)
+                    .map(
+                      (h) =>
+                        `<div class="border-b border-slate-800 pb-1"><span class="text-slate-400">[${escapeHTML(h.timestamp)}]</span> ${escapeHTML(h.sql.slice(0, 140))}</div>`
+                    )
+                    .join('')}
+                </div>`
+              : ''
+          }
 
           <div class="p-3 rounded-xl bg-blue-50 border border-blue-200 text-[11px] text-blue-900 space-y-1">
             <div class="font-bold">Run in MySQL Workbench / XAMPP phpMyAdmin</div>
@@ -620,6 +668,26 @@ JOIN products p ON w.product_id = p.product_id;`
         </div>
       </div>
     `;
+
+    const sqlInput = document.getElementById('sql-file-input');
+    if (sqlInput) {
+      sqlInput.addEventListener('change', async (e) => {
+        const files = Array.from(e.target.files || []);
+        for (const file of files) {
+          try {
+            const sqlText = await file.text();
+            const res = await window.OlistSQL.execute(sqlText);
+            window.OlistDB.setDataSourceMode(`Executed .sql file (${file.name})`);
+            state.importLogs.unshift(`✓ Executed ${file.name}: ${res.summary} (${res.executionMs} ms)`);
+            window.AppUI.toast(`Executed ${file.name} successfully!`, 'success');
+          } catch (err) {
+            state.importLogs.unshift(`✕ SQL error in ${file.name}: ${err.message}`);
+            window.AppUI.toast(err.message, 'error');
+          }
+        }
+        render();
+      });
+    }
 
     document.getElementById('csv-file-input').addEventListener('change', async (e) => {
       const files = Array.from(e.target.files || []);
@@ -664,7 +732,7 @@ JOIN products p ON w.product_id = p.product_id;`
           <button onclick="DbmsUI.setSubView('sql')" class="px-3 py-1.5 text-xs font-semibold rounded-lg transition ${state.subView === 'sql' ? 'bg-white text-emerald-700 shadow-sm' : 'text-slate-600'}">SQL Console</button>
           <button onclick="DbmsUI.setSubView('er')" class="px-3 py-1.5 text-xs font-semibold rounded-lg transition ${state.subView === 'er' ? 'bg-white text-emerald-700 shadow-sm' : 'text-slate-600'}">ER Diagram</button>
           <button onclick="DbmsUI.setSubView('browser')" class="px-3 py-1.5 text-xs font-semibold rounded-lg transition ${state.subView === 'browser' ? 'bg-white text-emerald-700 shadow-sm' : 'text-slate-600'}">Table Browser & CRUD</button>
-          <button onclick="DbmsUI.setSubView('import')" class="px-3 py-1.5 text-xs font-semibold rounded-lg transition ${state.subView === 'import' ? 'bg-white text-emerald-700 shadow-sm' : 'text-slate-600'}">CSV Import / Backup</button>
+          <button onclick="DbmsUI.setSubView('import')" class="px-3 py-1.5 text-xs font-semibold rounded-lg transition ${state.subView === 'import' ? 'bg-white text-emerald-700 shadow-sm' : 'text-slate-600'}">.sql Runner &amp; CSV</button>
         </div>
       </div>
       <div id="dbms-subview"></div>
@@ -755,7 +823,30 @@ JOIN products p ON w.product_id = p.product_id;`
     },
     confirmResetSeed: async () => {
       await window.OlistDB.resetToSeed();
-      window.AppUI.toast('Database reset to Olist Brazilian E-Commerce sample dataset.', 'success');
+      window.AppUI.toast('Database reloaded from sql/01_schema.sql + sql/02_seed_data.sql!', 'success');
+    },
+    exportSQLHistory: () => {
+      const log = window.OlistDB.getSQLLog ? window.OlistDB.getSQLLog() : [];
+      const content =
+        '-- Live SQL Audit Log from Mercado Brasil\n\n' +
+        log
+          .slice()
+          .reverse()
+          .map((item) => `-- [${item.timestamp}] ${item.summary}\n${item.sql}`)
+          .join('\n\n');
+      downloadFile('olist_sql_history.sql', content, 'text/sql;charset=utf-8;');
+    },
+    loadRepoSQLFile: async (filePath) => {
+      try {
+        const res = await fetch(filePath, { cache: 'no-store' });
+        if (!res.ok) throw new Error(`Could not load ${filePath} (open via http:// or GitHub Pages)`);
+        state.sqlText = await res.text();
+        state.lastError = null;
+        render();
+        window.AppUI.toast(`Loaded ${filePath} into SQL Console`, 'info');
+      } catch (err) {
+        window.AppUI.toast(err.message, 'error');
+      }
     },
     loadPreset: async (idx) => {
       state.sqlText = PRESET_QUERIES[idx].sql;

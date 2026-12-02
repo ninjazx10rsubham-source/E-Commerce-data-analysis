@@ -1,40 +1,73 @@
 /**
- * Pure JavaScript Relational SQL Query Engine
- * Executes SELECT (with multi-JOIN, WHERE, GROUP BY, aggregates, ORDER BY, LIMIT),
- * INSERT, UPDATE, DELETE, SHOW TABLES, and DESCRIBE against local OlistDB.
+ * Pure JavaScript Relational SQL Engine (MySQL 8.0 Compatible Subset)
+ * Executes 01_schema.sql, 02_seed_data.sql, 03_analysis_queries.sql, and live queries:
+ * - CREATE DATABASE, USE, SET FOREIGN_KEY_CHECKS
+ * - CREATE TABLE (PK, FK, INDEX, CHECK, ENGINE), DROP TABLE
+ * - CREATE VIEW, DROP VIEW
+ * - Multi-row INSERT INTO, UPDATE, DELETE FROM
+ * - WITH CTEs, SELECT, INNER/LEFT JOIN, WHERE, GROUP BY, Aggregates, ORDER BY, LIMIT
+ * - Functions: COUNT(DISTINCT), SUM, AVG, MIN, MAX, ROUND, COALESCE, NULLIF, DATE_FORMAT, DATEDIFF, CASE WHEN
  */
 
 window.OlistSQL = (function () {
-  function tokenizeValuesList(str) {
-    const tokens = [];
+  function stripSqlComments(sql) {
+    return sql
+      .split('\n')
+      .map((line) => {
+        let inQuote = false;
+        let qChar = '';
+        for (let i = 0; i < line.length; i++) {
+          const ch = line[i];
+          if (inQuote) {
+            if (ch === '\\') {
+              i++;
+            } else if (ch === qChar) {
+              inQuote = false;
+            }
+          } else if (ch === "'" || ch === '"') {
+            inQuote = true;
+            qChar = ch;
+          } else if (ch === '-' && line[i + 1] === '-') {
+            return line.slice(0, i);
+          }
+        }
+        return line;
+      })
+      .join('\n');
+  }
+
+  function splitStatements(sql) {
+    const cleaned = stripSqlComments(sql);
+    const stmts = [];
     let curr = '';
     let inQuote = false;
-    let quoteChar = '';
-    for (let i = 0; i < str.length; i++) {
-      const ch = str[i];
+    let qChar = '';
+    for (let i = 0; i < cleaned.length; i++) {
+      const ch = cleaned[i];
       if (inQuote) {
-        if (ch === quoteChar && str[i + 1] === quoteChar) {
-          curr += quoteChar;
+        if (ch === '\\' && i + 1 < cleaned.length) {
+          curr += ch + cleaned[i + 1];
           i++;
-        } else if (ch === quoteChar) {
-          inQuote = false;
-          curr += ch;
+        } else if (ch === qChar && cleaned[i + 1] === qChar) {
+          curr += ch + ch;
+          i++;
         } else {
+          if (ch === qChar) inQuote = false;
           curr += ch;
         }
       } else if (ch === "'" || ch === '"') {
         inQuote = true;
-        quoteChar = ch;
+        qChar = ch;
         curr += ch;
-      } else if (ch === ',') {
-        tokens.push(curr.trim());
+      } else if (ch === ';') {
+        if (curr.trim()) stmts.push(curr.trim());
         curr = '';
       } else {
         curr += ch;
       }
     }
-    if (curr.trim()) tokens.push(curr.trim());
-    return tokens;
+    if (curr.trim()) stmts.push(curr.trim());
+    return stmts;
   }
 
   function splitTopLevelCommas(str) {
@@ -46,8 +79,16 @@ window.OlistSQL = (function () {
     for (let i = 0; i < str.length; i++) {
       const ch = str[i];
       if (inQuote) {
-        if (ch === quoteChar) inQuote = false;
-        curr += ch;
+        if (ch === '\\' && i + 1 < str.length) {
+          curr += ch + str[i + 1];
+          i++;
+        } else if (ch === quoteChar && str[i + 1] === quoteChar) {
+          curr += quoteChar + quoteChar;
+          i++;
+        } else {
+          if (ch === quoteChar) inQuote = false;
+          curr += ch;
+        }
       } else if (ch === "'" || ch === '"') {
         inQuote = true;
         quoteChar = ch;
@@ -69,11 +110,62 @@ window.OlistSQL = (function () {
     return parts;
   }
 
+  function tokenizeValuesList(str) {
+    return splitTopLevelCommas(str);
+  }
+
+  function splitValueTuples(valuesBlock) {
+    const tuples = [];
+    let curr = '';
+    let depth = 0;
+    let inQuote = false;
+    let qChar = '';
+    for (let i = 0; i < valuesBlock.length; i++) {
+      const ch = valuesBlock[i];
+      if (inQuote) {
+        if (ch === '\\' && i + 1 < valuesBlock.length) {
+          curr += ch + valuesBlock[i + 1];
+          i++;
+        } else if (ch === qChar && valuesBlock[i + 1] === qChar) {
+          curr += qChar + qChar;
+          i++;
+        } else {
+          if (ch === qChar) inQuote = false;
+          curr += ch;
+        }
+      } else if (ch === "'" || ch === '"') {
+        inQuote = true;
+        qChar = ch;
+        curr += ch;
+      } else if (ch === '(') {
+        if (depth === 0) curr = '';
+        else curr += ch;
+        depth++;
+      } else if (ch === ')') {
+        depth--;
+        if (depth === 0) {
+          tuples.push(curr);
+          curr = '';
+        } else {
+          curr += ch;
+        }
+      } else if (depth > 0) {
+        curr += ch;
+      }
+    }
+    return tuples;
+  }
+
   function parseLiteral(raw) {
     const s = raw.trim();
     if (/^NULL$/i.test(s)) return null;
     if ((s.startsWith("'") && s.endsWith("'")) || (s.startsWith('"') && s.endsWith('"'))) {
-      return s.slice(1, -1);
+      const inner = s.slice(1, -1);
+      return inner
+        .replace(/''/g, "'")
+        .replace(/\\'/g, "'")
+        .replace(/\\"/g, '"')
+        .replace(/\\\\/g, '\\');
     }
     if (s !== '' && !Number.isNaN(Number(s))) return Number(s);
     return s;
@@ -82,12 +174,10 @@ window.OlistSQL = (function () {
   function resolveField(row, expr) {
     const key = expr.trim();
     if (key in row) return row[key];
-    // Try stripping table/alias prefix if unambiguous
     if (key.includes('.')) {
       const shortKey = key.split('.').pop();
       if (shortKey in row) return row[shortKey];
     }
-    // Check suffix match
     const match = Object.keys(row).find((k) => k === key || k.endsWith('.' + key));
     return match !== undefined ? row[match] : undefined;
   }
@@ -117,11 +207,7 @@ window.OlistSQL = (function () {
       if (ch === '(') depth++;
       if (ch === ')') depth = Math.max(0, depth - 1);
 
-      if (
-        depth === 0 &&
-        upper.slice(i, i + kwLen + 2) === ` ${keyword} ` &&
-        i > 0
-      ) {
+      if (depth === 0 && upper.slice(i, i + kwLen + 2) === ` ${keyword} ` && i > 0) {
         parts.push(curr.trim());
         curr = '';
         i += kwLen + 1;
@@ -133,19 +219,160 @@ window.OlistSQL = (function () {
     return parts;
   }
 
-  function evalCondition(row, cond) {
+  function parseDateMs(val) {
+    if (!val) return null;
+    const ms = Date.parse(String(val).trim().replace(' ', 'T'));
+    return Number.isNaN(ms) ? null : ms;
+  }
+
+  function evalScalarExpr(row, rawExpr, ctes = {}) {
+    const expr = rawExpr.trim();
+    if (!expr) return null;
+
+    // Scalar subquery referencing CTE: (SELECT col FROM cte_name)
+    const subMatch = expr.match(/^\(\s*SELECT\s+([a-zA-Z0-9_.]+)\s+FROM\s+([a-zA-Z0-9_]+)\s*\)$/i);
+    if (subMatch && ctes[subMatch[2]]) {
+      const firstRow = ctes[subMatch[2]][0];
+      return firstRow ? resolveField(firstRow, subMatch[1]) : null;
+    }
+
+    // Literal number or string
+    if (/^(['"]).*\1$/.test(expr) || /^-?\d+(\.\d+)?$/.test(expr) || /^NULL$/i.test(expr)) {
+      return parseLiteral(expr);
+    }
+
+    // CASE WHEN ... THEN ... ELSE ... END
+    if (/^CASE\b/i.test(expr) && /\bEND$/i.test(expr)) {
+      const inner = expr.replace(/^CASE\s+/i, '').replace(/\s+END$/i, '').trim();
+      const elseIdx = inner.search(/\s+ELSE\s+/i);
+      const whenPart = elseIdx >= 0 ? inner.slice(0, elseIdx) : inner;
+      const elseExpr = elseIdx >= 0 ? inner.slice(elseIdx).replace(/^\s+ELSE\s+/i, '').trim() : 'NULL';
+
+      const clauses = whenPart.split(/\s+WHEN\s+/i).filter(Boolean);
+      for (const cl of clauses) {
+        const m = cl.match(/^(?:WHEN\s+)?([\s\S]+?)\s+THEN\s+([\s\S]+)$/i);
+        if (m && evalCondition(row, m[1].trim(), ctes)) {
+          return evalScalarExpr(row, m[2].trim(), ctes);
+        }
+      }
+      return evalScalarExpr(row, elseExpr, ctes);
+    }
+
+    // DATE_FORMAT(col, '%Y-%m')
+    const dfMatch = expr.match(/^DATE_FORMAT\s*\(\s*(.+?)\s*,\s*['"](.+?)['"]\s*\)$/i);
+    if (dfMatch) {
+      const v = String(evalScalarExpr(row, dfMatch[1], ctes) ?? '');
+      const fmt = dfMatch[2];
+      if (!v) return '';
+      if (fmt === '%Y-%m') return v.slice(0, 7);
+      if (fmt === '%Y-%m-%d') return v.slice(0, 10);
+      if (fmt === '%Y') return v.slice(0, 4);
+      return v.slice(0, 10);
+    }
+
+    // DATEDIFF(d1, d2)
+    const ddMatch = expr.match(/^DATEDIFF\s*\(([\s\S]+)\)$/i);
+    if (ddMatch) {
+      const args = splitTopLevelCommas(ddMatch[1]);
+      if (args.length === 2) {
+        const d1 = parseDateMs(evalScalarExpr(row, args[0], ctes));
+        const d2 = parseDateMs(evalScalarExpr(row, args[1], ctes));
+        if (d1 === null || d2 === null) return null;
+        return Math.round((d1 - d2) / 86400000);
+      }
+    }
+
+    // COALESCE(a, b)
+    const coalMatch = expr.match(/^COALESCE\s*\(([\s\S]+)\)$/i);
+    if (coalMatch) {
+      const args = splitTopLevelCommas(coalMatch[1]);
+      for (const a of args) {
+        const val = evalScalarExpr(row, a, ctes);
+        if (val !== null && val !== undefined && val !== '') return val;
+      }
+      return null;
+    }
+
+    // NULLIF(a, b)
+    const nullifMatch = expr.match(/^NULLIF\s*\(([\s\S]+)\)$/i);
+    if (nullifMatch) {
+      const args = splitTopLevelCommas(nullifMatch[1]);
+      if (args.length === 2) {
+        const a = evalScalarExpr(row, args[0], ctes);
+        const b = evalScalarExpr(row, args[1], ctes);
+        return a === b ? null : a;
+      }
+    }
+
+    // ROUND(expr, N)
+    const roundMatch = expr.match(/^ROUND\s*\(([\s\S]+)\)$/i);
+    if (roundMatch) {
+      const args = splitTopLevelCommas(roundMatch[1]);
+      const val = Number(evalScalarExpr(row, args[0], ctes));
+      const digits = args[1] !== undefined ? Number(args[1]) : 0;
+      if (Number.isNaN(val)) return null;
+      return Number(val.toFixed(digits));
+    }
+
+    // Simple binary arithmetic outside parentheses
+    let depth = 0;
+    let inQ = false;
+    let qCh = '';
+    for (let i = expr.length - 1; i >= 0; i--) {
+      const ch = expr[i];
+      if (inQ) {
+        if (ch === qCh) inQ = false;
+        continue;
+      }
+      if (ch === "'" || ch === '"') {
+        inQ = true;
+        qCh = ch;
+        continue;
+      }
+      if (ch === ')') depth++;
+      else if (ch === '(') depth--;
+      else if (depth === 0 && (ch === '+' || ch === '-' || ch === '*' || ch === '/') && i > 0) {
+        const leftStr = expr.slice(0, i).trim();
+        const rightStr = expr.slice(i + 1).trim();
+        if (leftStr && rightStr) {
+          const l = Number(evalScalarExpr(row, leftStr, ctes) ?? 0);
+          const r = Number(evalScalarExpr(row, rightStr, ctes) ?? 0);
+          if (ch === '+') return Number((l + r).toFixed(4));
+          if (ch === '-') return Number((l - r).toFixed(4));
+          if (ch === '*') return Number((l * r).toFixed(4));
+          if (ch === '/') return r === 0 ? null : Number((l / r).toFixed(4));
+        }
+      }
+    }
+
+    if (expr.startsWith('(') && expr.endsWith(')')) {
+      return evalScalarExpr(row, expr.slice(1, -1), ctes);
+    }
+
+    return resolveField(row, expr);
+  }
+
+  function evalCondition(row, cond, ctes = {}) {
     const trimmed = cond.trim().replace(/^\((.*)\)$/, '$1').trim();
+
+    const betweenMatch = trimmed.match(/^(.+?)\s+BETWEEN\s+(.+?)\s+AND\s+(.+)$/i);
+    if (betweenMatch) {
+      const val = Number(evalScalarExpr(row, betweenMatch[1], ctes));
+      const low = Number(parseLiteral(betweenMatch[2]));
+      const high = Number(parseLiteral(betweenMatch[3]));
+      return !Number.isNaN(val) && val >= low && val <= high;
+    }
 
     const isNullMatch = trimmed.match(/^(.+?)\s+IS\s+(NOT\s+)?NULL$/i);
     if (isNullMatch) {
-      const val = resolveField(row, isNullMatch[1]);
+      const val = evalScalarExpr(row, isNullMatch[1], ctes);
       const isEmpty = val === null || val === undefined || val === '';
       return isNullMatch[2] ? !isEmpty : isEmpty;
     }
 
     const inMatch = trimmed.match(/^(.+?)\s+(NOT\s+)?IN\s*\((.+)\)$/i);
     if (inMatch) {
-      const val = resolveField(row, inMatch[1]);
+      const val = evalScalarExpr(row, inMatch[1], ctes);
       const list = tokenizeValuesList(inMatch[3]).map(parseLiteral);
       const found = list.some((item) => String(item) === String(val));
       return inMatch[2] ? !found : found;
@@ -153,7 +380,7 @@ window.OlistSQL = (function () {
 
     const likeMatch = trimmed.match(/^(.+?)\s+(NOT\s+)?LIKE\s+(.+)$/i);
     if (likeMatch) {
-      const val = String(resolveField(row, likeMatch[1]) ?? '');
+      const val = String(evalScalarExpr(row, likeMatch[1], ctes) ?? '');
       const pattern = String(parseLiteral(likeMatch[3]));
       const regexStr =
         '^' +
@@ -171,9 +398,9 @@ window.OlistSQL = (function () {
       throw new Error(`Unsupported WHERE condition: "${cond}"`);
     }
 
-    const leftVal = resolveField(row, opMatch[1]);
+    const leftVal = evalScalarExpr(row, opMatch[1], ctes);
     const op = opMatch[2];
-    const rightVal = parseLiteral(opMatch[3]);
+    const rightVal = evalScalarExpr(row, opMatch[3], ctes);
 
     const leftNum = Number(leftVal);
     const rightNum = Number(rightVal);
@@ -183,6 +410,7 @@ window.OlistSQL = (function () {
       leftVal !== undefined &&
       rightVal !== '' &&
       rightVal !== null &&
+      rightVal !== undefined &&
       !Number.isNaN(leftNum) &&
       !Number.isNaN(rightNum);
 
@@ -208,13 +436,13 @@ window.OlistSQL = (function () {
     }
   }
 
-  function buildWherePredicate(whereClause) {
+  function buildWherePredicate(whereClause, ctes = {}) {
     if (!whereClause) return () => true;
     const orBranches = splitLogical(whereClause, 'OR');
     return (row) =>
       orBranches.some((branch) => {
         const andConds = splitLogical(branch, 'AND');
-        return andConds.every((c) => evalCondition(row, c));
+        return andConds.every((c) => evalCondition(row, c, ctes));
       });
   }
 
@@ -238,148 +466,97 @@ window.OlistSQL = (function () {
     return merged;
   }
 
+  function containsAggregate(expr) {
+    return /\b(COUNT|SUM|AVG|MIN|MAX)\s*\(/i.test(expr);
+  }
+
   function parseSelectSpec(selectStr) {
     const rawItems = splitTopLevelCommas(selectStr);
     return rawItems.map((item) => {
-      const asMatch = item.match(/^(.+?)\s+AS\s+([a-zA-Z0-9_]+|"[^"]+")$/i);
+      const asMatch = item.match(/^([\s\S]+?)\s+AS\s+([a-zA-Z0-9_]+|"[^"]+")$/i);
       const expr = (asMatch ? asMatch[1] : item).trim();
       const alias = asMatch ? asMatch[2].replace(/"/g, '') : null;
 
-      // Check aggregate: COUNT(*), SUM(col), AVG(col), MIN(col), MAX(col)
-      const aggMatch = expr.match(/^(COUNT|SUM|AVG|MIN|MAX)\s*\(\s*(.+?)\s*\)$/i);
-      if (aggMatch) {
-        const fn = aggMatch[1].toUpperCase();
-        const arg = aggMatch[2].trim();
-        return {
-          kind: 'agg',
-          fn,
-          arg,
-          expr,
-          outputName: alias || `${fn.toLowerCase()}_${arg === '*' ? 'all' : arg.replace(/\./g, '_')}`
-        };
+      if (expr === '*') {
+        return { kind: 'wildcard', expr, outputName: '*' };
       }
 
-      // Check simple arithmetic expression: e.g. oi.price + oi.freight_value
-      const arithMatch = expr.match(/^([a-zA-Z0-9_.]+)\s*([+\-*/])\s*([a-zA-Z0-9_.]+)$/);
-      if (arithMatch) {
-        return {
-          kind: 'arith',
-          left: arithMatch[1],
-          op: arithMatch[2],
-          right: arithMatch[3],
-          expr,
-          outputName: alias || expr
-        };
-      }
-
-      const defaultName = expr.includes('.') ? expr.split('.').pop() : expr;
       return {
-        kind: expr === '*' ? 'wildcard' : 'col',
+        kind: containsAggregate(expr) ? 'agg_expr' : 'scalar',
         expr,
-        outputName: alias || defaultName
+        outputName: alias || (expr.includes('.') && !expr.includes('(') ? expr.split('.').pop() : expr)
       };
     });
   }
 
-  function evalScalarSpec(row, spec) {
-    if (spec.kind === 'col') {
-      return resolveField(row, spec.expr);
-    }
-    if (spec.kind === 'arith') {
-      const l = Number(resolveField(row, spec.left) ?? 0);
-      const r = Number(resolveField(row, spec.right) ?? 0);
-      if (spec.op === '+') return Number((l + r).toFixed(2));
-      if (spec.op === '-') return Number((l - r).toFixed(2));
-      if (spec.op === '*') return Number((l * r).toFixed(2));
-      if (spec.op === '/') return r === 0 ? null : Number((l / r).toFixed(2));
-    }
-    return null;
-  }
-
-  function evalAggregate(groupRows, spec) {
-    if (spec.fn === 'COUNT') {
-      if (spec.arg === '*') return groupRows.length;
+  function evalAggregateToken(groupRows, fn, argRaw, ctes) {
+    const arg = argRaw.trim();
+    if (fn === 'COUNT') {
+      const distMatch = arg.match(/^DISTINCT\s+([\s\S]+)$/i);
+      if (distMatch) {
+        const seen = new Set();
+        groupRows.forEach((r) => {
+          const v = evalScalarExpr(r, distMatch[1], ctes);
+          if (v !== null && v !== undefined && v !== '') seen.add(String(v));
+        });
+        return seen.size;
+      }
+      if (arg === '*') return groupRows.length;
       return groupRows.filter((r) => {
-        const v = resolveField(r, spec.arg);
+        const v = evalScalarExpr(r, arg, ctes);
         return v !== null && v !== undefined && v !== '';
       }).length;
     }
 
-    const nums = groupRows
-      .map((r) => Number(resolveField(r, spec.arg)))
-      .filter((n) => !Number.isNaN(n));
+    const vals = groupRows
+      .map((r) => evalScalarExpr(r, arg, ctes))
+      .filter((v) => v !== null && v !== undefined && v !== '');
 
+    if (vals.length === 0) return null;
+
+    if (fn === 'MIN' || fn === 'MAX') {
+      const allNumeric = vals.every((v) => !Number.isNaN(Number(v)));
+      if (allNumeric) {
+        const nums = vals.map(Number);
+        return fn === 'MIN' ? Math.min(...nums) : Math.max(...nums);
+      }
+      const sorted = vals.map(String).sort();
+      return fn === 'MIN' ? sorted[0] : sorted[sorted.length - 1];
+    }
+
+    const nums = vals.map(Number).filter((n) => !Number.isNaN(n));
     if (nums.length === 0) return null;
-    if (spec.fn === 'SUM') return Number(nums.reduce((a, b) => a + b, 0).toFixed(2));
-    if (spec.fn === 'AVG') return Number((nums.reduce((a, b) => a + b, 0) / nums.length).toFixed(2));
-    if (spec.fn === 'MIN') return Math.min(...nums);
-    if (spec.fn === 'MAX') return Math.max(...nums);
+    if (fn === 'SUM') return Number(nums.reduce((a, b) => a + b, 0).toFixed(4));
+    if (fn === 'AVG') return Number((nums.reduce((a, b) => a + b, 0) / nums.length).toFixed(4));
     return null;
   }
 
-  function stripSqlComments(sql) {
-    return sql
-      .split('\n')
-      .map((line) => {
-        let inQuote = false;
-        let qChar = '';
-        for (let i = 0; i < line.length; i++) {
-          const ch = line[i];
-          if (inQuote) {
-            if (ch === qChar) inQuote = false;
-          } else if (ch === "'" || ch === '"') {
-            inQuote = true;
-            qChar = ch;
-          } else if (ch === '-' && line[i + 1] === '-') {
-            return line.slice(0, i);
-          }
-        }
-        return line;
-      })
-      .join('\n');
-  }
-
-  function splitStatements(sql) {
-    const cleaned = stripSqlComments(sql);
-    const stmts = [];
-    let curr = '';
-    let inQuote = false;
-    let qChar = '';
-    for (let i = 0; i < cleaned.length; i++) {
-      const ch = cleaned[i];
-      if (inQuote) {
-        if (ch === qChar && cleaned[i + 1] === qChar) {
-          curr += ch + ch;
-          i++;
-        } else {
-          if (ch === qChar) inQuote = false;
-          curr += ch;
-        }
-      } else if (ch === "'" || ch === '"') {
-        inQuote = true;
-        qChar = ch;
-        curr += ch;
-      } else if (ch === ';') {
-        if (curr.trim()) stmts.push(curr.trim());
-        curr = '';
-      } else {
-        curr += ch;
-      }
+  function evalAggregateExpression(groupRows, rawExpr, ctes = {}) {
+    let resolved = rawExpr.trim();
+    const aggPattern = /\b(COUNT|SUM|AVG|MIN|MAX)\s*\(([^()]*)\)/i;
+    let safety = 0;
+    while (aggPattern.test(resolved) && safety++ < 15) {
+      resolved = resolved.replace(aggPattern, (_, fn, arg) => {
+        const val = evalAggregateToken(groupRows, fn.toUpperCase(), arg, ctes);
+        if (val === null || val === undefined) return 'NULL';
+        if (typeof val === 'string') return "'" + val.replace(/'/g, "''") + "'";
+        return String(val);
+      });
     }
-    if (curr.trim()) stmts.push(curr.trim());
-    return stmts;
+    const sample = groupRows[0] || {};
+    return evalScalarExpr(sample, resolved, ctes);
   }
 
   function mapSqlType(rawType) {
     const t = rawType.toUpperCase();
-    if (/INT|DECIMAL|NUMERIC|FLOAT|DOUBLE|REAL|NUMBER/.test(t)) return 'number';
+    if (/INT|DECIMAL|NUMERIC|FLOAT|DOUBLE|REAL|NUMBER|TINYINT/.test(t)) return 'number';
     if (/DATE|TIME/.test(t)) return 'datetime';
     return 'string';
   }
 
   function parseCreateTable(sql) {
     const m = sql.match(
-      /^CREATE\s+TABLE\s+(IF\s+NOT\s+EXISTS\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\s*\(([\s\S]+)\)$/i
+      /^CREATE\s+TABLE\s+(IF\s+NOT\s+EXISTS\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\s*\(([\s\S]+?)\)(?:\s+ENGINE\s*=.*)?$/i
     );
     if (!m) return null;
 
@@ -393,6 +570,10 @@ window.OlistSQL = (function () {
     const fks = [];
 
     for (const def of defs) {
+      // Ignore INDEX / KEY / UNIQUE INDEX / CHECK constraints cleanly
+      if (/^(?:UNIQUE\s+)?(?:INDEX|KEY)\b/i.test(def)) continue;
+      if (/^(?:CONSTRAINT\s+\S+\s+)?CHECK\s*\(/i.test(def)) continue;
+
       const pkConstraint = def.match(/^(?:CONSTRAINT\s+\S+\s+)?PRIMARY\s+KEY\s*\(([^)]+)\)$/i);
       if (pkConstraint) {
         pkConstraint[1]
@@ -415,7 +596,9 @@ window.OlistSQL = (function () {
         continue;
       }
 
-      const colMatch = def.match(/^([`"]?[a-zA-Z_][a-zA-Z0-9_]*[`"]?)\s+([a-zA-Z]+(?:\s*\([^)]+\))?)(.*)$/i);
+      const colMatch = def.match(
+        /^([`"]?[a-zA-Z_][a-zA-Z0-9_]*[`"]?)\s+([a-zA-Z]+(?:\s*\([^)]+\))?)(.*)$/i
+      );
       if (!colMatch) {
         throw new Error(`Invalid column definition in CREATE TABLE: "${def}"`);
       }
@@ -447,23 +630,78 @@ window.OlistSQL = (function () {
     return { tableName, ifNotExists, schemaDef: { pk, fks, columns } };
   }
 
-  async function execute(rawSql) {
+  async function resolveTableOrViewRows(name, ctes = {}) {
+    if (ctes[name]) return ctes[name];
+    const viewSql = window.OlistDB.getView(name);
+    if (viewSql) {
+      const res = await executeSelect(viewSql, performance.now(), ctes);
+      return res.rows;
+    }
+    return window.OlistDB.getTable(name);
+  }
+
+  async function execute(rawSql, options = {}) {
     const start = performance.now();
     const statements = splitStatements(rawSql);
     if (statements.length === 0) throw new Error('Please enter a SQL query.');
 
-    let lastRes = null;
-    for (const stmt of statements) {
-      lastRes = await executeSingle(stmt, start);
+    const runAll = async () => {
+      let lastRes = null;
+      for (const stmt of statements) {
+        lastRes = await executeSingle(stmt, start);
+      }
+      if (statements.length > 1 && lastRes) {
+        lastRes.summary = `${statements.length} statements executed — ${lastRes.summary}`;
+      }
+      return lastRes;
+    };
+
+    const result =
+      statements.length > 5 && window.OlistDB.runBatch
+        ? await window.OlistDB.runBatch(runAll)
+        : await runAll();
+
+    if (!options.skipLog && window.OlistDB.recordSQL) {
+      window.OlistDB.recordSQL(rawSql, result.summary);
     }
-    if (statements.length > 1 && lastRes) {
-      lastRes.summary = `${statements.length} statements executed — ${lastRes.summary}`;
-    }
-    return lastRes;
+    return result;
   }
 
   async function executeSingle(sql, start) {
-    // 0a. CREATE TABLE
+    // CREATE DATABASE / USE / SET
+    const createDbMatch = sql.match(/^CREATE\s+DATABASE\s+(?:IF\s+NOT\s+EXISTS\s+)?([a-zA-Z0-9_]+)/i);
+    if (createDbMatch) {
+      return buildResult(['database', 'status'], [{ database: createDbMatch[1], status: 'READY' }], start, `CREATE DATABASE (${createDbMatch[1]})`);
+    }
+
+    const useMatch = sql.match(/^USE\s+([a-zA-Z0-9_]+)$/i);
+    if (useMatch) {
+      window.OlistDB.setActiveDatabase(useMatch[1]);
+      return buildResult(['database', 'status'], [{ database: useMatch[1], status: 'ACTIVE' }], start, `USE ${useMatch[1]}`);
+    }
+
+    const setFkMatch = sql.match(/^SET\s+FOREIGN_KEY_CHECKS\s*=\s*(0|1|ON|OFF)$/i);
+    if (setFkMatch) {
+      const on = setFkMatch[1] === '1' || /^ON$/i.test(setFkMatch[1]);
+      window.OlistDB.setForeignKeyChecks(on);
+      return buildResult(['setting', 'value'], [{ setting: 'FOREIGN_KEY_CHECKS', value: on ? 1 : 0 }], start, 'SET FOREIGN_KEY_CHECKS');
+    }
+
+    // DROP VIEW
+    const dropViewMatch = sql.match(/^DROP\s+VIEW\s+(IF\s+EXISTS\s+)?([a-zA-Z_][a-zA-Z0-9_]*)$/i);
+    if (dropViewMatch) {
+      await window.OlistDB.dropView(dropViewMatch[2]);
+      return buildResult(['view', 'status'], [{ view: dropViewMatch[2], status: 'DROPPED' }], start, `DROP VIEW (${dropViewMatch[2]})`);
+    }
+
+    // CREATE VIEW
+    const createViewMatch = sql.match(/^CREATE\s+(?:OR\s+REPLACE\s+)?VIEW\s+([a-zA-Z_][a-zA-Z0-9_]*)\s+AS\s+([\s\S]+)$/i);
+    if (createViewMatch) {
+      await window.OlistDB.createView(createViewMatch[1], createViewMatch[2].trim());
+      return buildResult(['view', 'status'], [{ view: createViewMatch[1], status: 'CREATED' }], start, `CREATE VIEW (${createViewMatch[1]})`);
+    }
+
+    // CREATE TABLE
     if (/^CREATE\s+TABLE\b/i.test(sql)) {
       const parsed = parseCreateTable(sql);
       if (!parsed) throw new Error('Invalid CREATE TABLE syntax.');
@@ -487,12 +725,12 @@ window.OlistSQL = (function () {
       );
     }
 
-    // 0b. DROP TABLE
+    // DROP TABLE
     const dropMatch = sql.match(/^DROP\s+TABLE\s+(IF\s+EXISTS\s+)?([a-zA-Z_][a-zA-Z0-9_]*)$/i);
     if (dropMatch) {
       const ifExists = Boolean(dropMatch[1]);
       const tableName = dropMatch[2];
-      const dropped = await window.OlistDB.dropTable(tableName, ifExists);
+      const dropped = await window.OlistDB.dropTable(tableName, ifExists, !window.OlistDB.getForeignKeyChecks());
       return buildResult(
         ['table_name', 'status'],
         [{ table_name: tableName, status: dropped ? 'DROPPED' : 'NOT FOUND (SKIPPED)' }],
@@ -501,19 +739,22 @@ window.OlistSQL = (function () {
       );
     }
 
-    // 1. SHOW TABLES
+    // SHOW TABLES
     if (/^SHOW\s+TABLES$/i.test(sql)) {
       const stats = window.OlistDB.getStats();
       const rows = window.OlistDB.getTableNames().map((t) => ({
         table_name: t,
+        type: 'BASE TABLE',
         row_count: stats.counts[t],
-        primary_key: window.OlistDB.getSchema(t).pk.join(', '),
-        description: window.OlistDB.getSchema(t).description
+        primary_key: window.OlistDB.getSchema(t).pk.join(', ')
       }));
-      return buildResult(['table_name', 'row_count', 'primary_key', 'description'], rows, start, 'SHOW TABLES');
+      Object.keys(window.OlistDB.getViews()).forEach((v) => {
+        rows.push({ table_name: v, type: 'VIEW', row_count: 'Virtual', primary_key: '—' });
+      });
+      return buildResult(['table_name', 'type', 'row_count', 'primary_key'], rows, start, 'SHOW TABLES');
     }
 
-    // 2. DESCRIBE <table>
+    // DESCRIBE <table>
     const descMatch = sql.match(/^(?:DESCRIBE|DESC)\s+([a-zA-Z0-9_]+)$/i);
     if (descMatch) {
       const tableName = descMatch[1];
@@ -528,29 +769,44 @@ window.OlistSQL = (function () {
       return buildResult(['column_name', 'data_type', 'key', 'references'], rows, start, 'DESCRIBE');
     }
 
-    // 3. INSERT INTO
+    // INSERT INTO (supports single or multi-row VALUES (...), (...))
     const insertMatch = sql.match(
-      /^INSERT\s+INTO\s+([a-zA-Z0-9_]+)\s*\(([^)]+)\)\s*VALUES\s*\((.+)\)$/is
+      /^INSERT\s+INTO\s+([a-zA-Z0-9_]+)\s*\(([^)]+)\)\s*VALUES\s*([\s\S]+)$/i
     );
     if (insertMatch) {
       const tableName = insertMatch[1];
       const cols = insertMatch[2].split(',').map((c) => c.trim());
-      const vals = tokenizeValuesList(insertMatch[3]).map(parseLiteral);
-      if (cols.length !== vals.length) {
-        throw new Error(`Column count (${cols.length}) does not match value count (${vals.length}).`);
-      }
-      const rowObj = {};
-      cols.forEach((c, idx) => {
-        rowObj[c] = vals[idx];
+      const tuples = splitValueTuples(insertMatch[3]);
+      if (tuples.length === 0) throw new Error('No VALUES tuples found in INSERT INTO.');
+
+      const rowsToInsert = tuples.map((tupleStr) => {
+        const vals = tokenizeValuesList(tupleStr).map(parseLiteral);
+        if (cols.length !== vals.length) {
+          throw new Error(`Column count (${cols.length}) does not match value count (${vals.length}).`);
+        }
+        const obj = {};
+        cols.forEach((c, idx) => {
+          obj[c] = vals[idx];
+        });
+        return obj;
       });
-      const inserted = await window.OlistDB.insertRow(tableName, rowObj);
-      return buildResult(Object.keys(inserted), [inserted], start, 'INSERT (1 row inserted)');
+
+      if (rowsToInsert.length === 1) {
+        const inserted = await window.OlistDB.insertRow(tableName, rowsToInsert[0], { skipLog: true });
+        return buildResult(Object.keys(inserted), [inserted], start, `INSERT (1 row into ${tableName})`);
+      } else {
+        const count = await window.OlistDB.insertRowsBatch(tableName, rowsToInsert, { skipLog: true });
+        return buildResult(
+          ['table_name', 'rows_inserted'],
+          [{ table_name: tableName, rows_inserted: count }],
+          start,
+          `INSERT (${count} rows into ${tableName})`
+        );
+      }
     }
 
-    // 4. UPDATE
-    const updateMatch = sql.match(
-      /^UPDATE\s+([a-zA-Z0-9_]+)\s+SET\s+(.+?)(?:\s+WHERE\s+(.+))?$/is
-    );
+    // UPDATE
+    const updateMatch = sql.match(/^UPDATE\s+([a-zA-Z0-9_]+)\s+SET\s+(.+?)(?:\s+WHERE\s+(.+))?$/is);
     if (updateMatch) {
       const tableName = updateMatch[1];
       const setAssignments = splitTopLevelCommas(updateMatch[2]).map((pair) => {
@@ -562,46 +818,146 @@ window.OlistSQL = (function () {
         };
       });
       const pred = buildWherePredicate(updateMatch[3]);
-      const count = await window.OlistDB.updateRows(tableName, pred, (row) => {
-        setAssignments.forEach((a) => {
-          row[a.col] = a.val;
-        });
-        return row;
-      });
+      const count = await window.OlistDB.updateRows(
+        tableName,
+        pred,
+        (row) => {
+          setAssignments.forEach((a) => {
+            row[a.col] = a.val;
+          });
+          return row;
+        },
+        { skipLog: true }
+      );
       return buildResult(['status', 'rows_affected'], [{ status: 'OK', rows_affected: count }], start, `UPDATE (${count} rows updated)`);
     }
 
-    // 5. DELETE FROM
+    // DELETE FROM
     const deleteMatch = sql.match(/^DELETE\s+FROM\s+([a-zA-Z0-9_]+)(?:\s+WHERE\s+(.+))?$/is);
     if (deleteMatch) {
       const tableName = deleteMatch[1];
       const pred = buildWherePredicate(deleteMatch[2]);
-      const count = await window.OlistDB.deleteRows(tableName, pred);
+      const count = await window.OlistDB.deleteRows(tableName, pred, { skipLog: true });
       return buildResult(['status', 'rows_deleted'], [{ status: 'OK', rows_deleted: count }], start, `DELETE (${count} rows deleted)`);
     }
 
-    // 6. SELECT ... FROM ...
-    const selectMatch = sql.match(
-      /^SELECT\s+([\s\S]+?)\s+FROM\s+([a-zA-Z0-9_]+)(?:\s+(?:AS\s+)?([a-zA-Z0-9_]+))?([\s\S]*)$/i
-    );
-    if (!selectMatch) {
-      throw new Error(
-        'Syntax error. Supported statements: SELECT, INSERT INTO, UPDATE, DELETE FROM, SHOW TABLES, DESCRIBE.'
-      );
+    // WITH CTEs + SELECT
+    if (/^WITH\b/i.test(sql)) {
+      return await executeWithCTE(sql, start);
     }
 
-    const selectRaw = selectMatch[1].trim();
-    const baseTable = selectMatch[2].trim();
-    let baseAlias = selectMatch[3] ? selectMatch[3].trim() : baseTable;
-    let tail = selectMatch[4] || '';
+    // SELECT
+    if (/^SELECT\b/i.test(sql)) {
+      return await executeSelect(sql, start, {});
+    }
 
-    // Avoid treating keywords as table alias
+    throw new Error(
+      'Syntax error. Supported: CREATE/DROP TABLE, CREATE/DROP VIEW, SELECT, WITH CTE, INSERT, UPDATE, DELETE, SHOW TABLES, DESCRIBE.'
+    );
+  }
+
+  async function executeWithCTE(sql, start) {
+    // Parse one or more CTEs: WITH a AS (...), b AS (...) SELECT ...
+    let rest = sql.replace(/^WITH\s+/i, '').trim();
+    const ctes = {};
+
+    while (true) {
+      const m = rest.match(/^([a-zA-Z_][a-zA-Z0-9_]*)\s+AS\s*\(/i);
+      if (!m) break;
+      const cteName = m[1];
+      const openIdx = rest.indexOf('(');
+      let depth = 0;
+      let inQ = false;
+      let qCh = '';
+      let closeIdx = -1;
+      for (let i = openIdx; i < rest.length; i++) {
+        const ch = rest[i];
+        if (inQ) {
+          if (ch === qCh) inQ = false;
+        } else if (ch === "'" || ch === '"') {
+          inQ = true;
+          qCh = ch;
+        } else if (ch === '(') {
+          depth++;
+        } else if (ch === ')') {
+          depth--;
+          if (depth === 0) {
+            closeIdx = i;
+            break;
+          }
+        }
+      }
+      if (closeIdx === -1) throw new Error(`Unclosed CTE parenthesis for "${cteName}"`);
+      const cteSql = rest.slice(openIdx + 1, closeIdx).trim();
+      const cteRes = await executeSelect(cteSql, start, ctes);
+      ctes[cteName] = cteRes.rows;
+
+      rest = rest.slice(closeIdx + 1).trim();
+      if (rest.startsWith(',')) {
+        rest = rest.slice(1).trim();
+      } else {
+        break;
+      }
+    }
+
+    return await executeSelect(rest, start, ctes);
+  }
+
+  function findTopLevelKeyword(str, keyword) {
+    let depth = 0;
+    let inQ = false;
+    let qCh = '';
+    const upper = str.toUpperCase();
+    const kw = keyword.toUpperCase();
+    for (let i = 0; i < str.length; i++) {
+      const ch = str[i];
+      if (inQ) {
+        if (ch === '\\') i++;
+        else if (ch === qCh) inQ = false;
+      } else if (ch === "'" || ch === '"') {
+        inQ = true;
+        qCh = ch;
+      } else if (ch === '(') {
+        depth++;
+      } else if (ch === ')') {
+        depth = Math.max(0, depth - 1);
+      } else if (depth === 0 && upper.startsWith(kw, i)) {
+        const prev = i === 0 ? ' ' : str[i - 1];
+        const next = i + kw.length >= str.length ? ' ' : str[i + kw.length];
+        if (/\s/.test(prev) && /\s/.test(next)) {
+          return i;
+        }
+      }
+    }
+    return -1;
+  }
+
+  async function executeSelect(sql, start, ctes = {}) {
+    const trimmedSql = sql.trim();
+    if (!/^SELECT\b/i.test(trimmedSql)) {
+      throw new Error(`Invalid SELECT query near: "${trimmedSql.slice(0, 60)}"`);
+    }
+    const fromIdx = findTopLevelKeyword(trimmedSql, 'FROM');
+    if (fromIdx === -1) {
+      throw new Error(`Missing FROM clause near: "${trimmedSql.slice(0, 60)}"`);
+    }
+
+    const selectRaw = trimmedSql.slice(6, fromIdx).trim();
+    const afterFrom = trimmedSql.slice(fromIdx + 4).trim();
+    const fromTargetMatch = afterFrom.match(/^([a-zA-Z0-9_]+)(?:\s+(?:AS\s+)?([a-zA-Z0-9_]+))?([\s\S]*)$/i);
+    if (!fromTargetMatch) {
+      throw new Error(`Invalid FROM target near: "${afterFrom.slice(0, 60)}"`);
+    }
+
+    const baseTable = fromTargetMatch[1].trim();
+    let baseAlias = fromTargetMatch[2] ? fromTargetMatch[2].trim() : baseTable;
+    let tail = fromTargetMatch[3] || '';
+
     if (/^(WHERE|JOIN|INNER|LEFT|GROUP|ORDER|LIMIT)$/i.test(baseAlias)) {
       tail = ` ${baseAlias}${tail}`;
       baseAlias = baseTable;
     }
 
-    // Extract optional clauses cleanly
     const joins = [];
     const joinRegex = /^\s*(INNER|LEFT)?\s*JOIN\s+([a-zA-Z0-9_]+)(?:\s+(?:AS\s+)?([a-zA-Z0-9_]+))?\s+ON\s+([a-zA-Z0-9_.]+)\s*=\s*([a-zA-Z0-9_.]+)/i;
     while (true) {
@@ -650,16 +1006,15 @@ window.OlistSQL = (function () {
       throw new Error(`Unexpected SQL clause near: "${tail.trim()}"`);
     }
 
-    // Load base rows
-    let workingRows = window.OlistDB.getTable(baseTable).map((r) => namespaceRow(r, baseAlias));
+    const rawBaseRows = await resolveTableOrViewRows(baseTable, ctes);
+    let workingRows = rawBaseRows.map((r) => namespaceRow(r, baseAlias));
 
-    // Execute JOINs using hash index for O(N + M) speed
     for (const j of joins) {
-      const rightRows = window.OlistDB.getTable(j.table);
+      const rightRows = await resolveTableOrViewRows(j.table, ctes);
       const rightIndex = new Map();
 
-      // Determine which side of ON belongs to the right table
-      const rightColPrefixed = j.rightCol.startsWith(j.alias + '.') || j.rightCol.startsWith(j.table + '.');
+      const rightColPrefixed =
+        j.rightCol.startsWith(j.alias + '.') || j.rightCol.startsWith(j.table + '.');
       const rightKeyName = rightColPrefixed
         ? j.rightCol.split('.').pop()
         : j.leftCol.split('.').pop();
@@ -686,29 +1041,36 @@ window.OlistSQL = (function () {
       workingRows = nextRows;
     }
 
-    // Apply WHERE filter
     if (whereClause) {
-      const pred = buildWherePredicate(whereClause);
+      const pred = buildWherePredicate(whereClause, ctes);
       workingRows = workingRows.filter(pred);
     }
 
     const specs = parseSelectSpec(selectRaw);
-    const hasAggregates = specs.some((s) => s.kind === 'agg');
+    const hasAggregates = specs.some((s) => s.kind === 'agg_expr');
 
     let outputRows = [];
     let outputColumns = [];
 
     if (groupByClause || hasAggregates) {
-      const groupCols = groupByClause
-        ? groupByClause.split(',').map((c) => c.trim())
+      const aliasExprMap = new Map();
+      specs.forEach((s) => {
+        if (s.outputName && s.expr && s.kind === 'scalar') {
+          aliasExprMap.set(s.outputName, s.expr);
+        }
+      });
+      const groupExprs = groupByClause
+        ? splitTopLevelCommas(groupByClause).map((ge) => aliasExprMap.get(ge) || ge)
         : [];
       const groups = new Map();
 
-      if (groupCols.length === 0) {
+      if (groupExprs.length === 0) {
         groups.set('__ALL__', workingRows);
       } else {
         for (const r of workingRows) {
-          const gKey = groupCols.map((c) => String(resolveField(r, c) ?? 'NULL')).join('||');
+          const gKey = groupExprs
+            .map((ge) => String(evalScalarExpr(r, ge, ctes) ?? 'NULL'))
+            .join('||');
           if (!groups.has(gKey)) groups.set(gKey, []);
           groups.get(gKey).push(r);
         }
@@ -718,8 +1080,8 @@ window.OlistSQL = (function () {
         const sample = gRows[0] || {};
         const outObj = {};
         for (const spec of specs) {
-          if (spec.kind === 'agg') {
-            outObj[spec.outputName] = evalAggregate(gRows, spec);
+          if (spec.kind === 'agg_expr') {
+            outObj[spec.outputName] = evalAggregateExpression(gRows, spec.expr, ctes);
           } else if (spec.kind === 'wildcard') {
             Object.keys(sample)
               .filter((k) => !k.includes('.'))
@@ -727,7 +1089,7 @@ window.OlistSQL = (function () {
                 outObj[k] = sample[k];
               });
           } else {
-            outObj[spec.outputName] = evalScalarSpec(sample, spec);
+            outObj[spec.outputName] = evalScalarExpr(sample, spec.expr, ctes);
           }
         }
         outputRows.push(outObj);
@@ -745,9 +1107,12 @@ window.OlistSQL = (function () {
           }
           return clean;
         });
+        const baseSchema = window.OlistDB.getSchema(baseTable);
         outputColumns = outputRows[0]
           ? Object.keys(outputRows[0])
-          : window.OlistDB.getSchema(baseTable).columns.map((c) => c.name);
+          : baseSchema
+            ? baseSchema.columns.map((c) => c.name)
+            : [];
       } else {
         outputRows = workingRows.map((r) => {
           const obj = {};
@@ -757,7 +1122,7 @@ window.OlistSQL = (function () {
                 if (!k.includes('.')) obj[k] = v;
               }
             } else {
-              obj[spec.outputName] = evalScalarSpec(r, spec);
+              obj[spec.outputName] = evalScalarExpr(r, spec.expr, ctes);
             }
           }
           return obj;
@@ -768,9 +1133,8 @@ window.OlistSQL = (function () {
       }
     }
 
-    // Apply ORDER BY
     if (orderByClause) {
-      const orderSpecs = orderByClause.split(',').map((part) => {
+      const orderSpecs = splitTopLevelCommas(orderByClause).map((part) => {
         const m = part.trim().match(/^(.+?)(?:\s+(ASC|DESC))?$/i);
         return {
           col: m[1].trim(),

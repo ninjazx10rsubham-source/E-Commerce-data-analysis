@@ -36,7 +36,8 @@ window.AppUI = (function () {
     const badge = document.getElementById('db-status-pill');
     if (!badge) return;
     const stats = window.OlistDB.getStats();
-    badge.innerHTML = `<span class="w-2 h-2 rounded-full bg-emerald-500 inline-block"></span><span>${stats.totalRows.toLocaleString()} rows • Local DB</span>`;
+    const srcLabel = stats.dataSourceMode.includes('sql/') ? 'SQL Files' : 'Local SQL DB';
+    badge.innerHTML = `<span class="w-2 h-2 rounded-full bg-emerald-500 inline-block"></span><span>${stats.totalRows.toLocaleString()} rows • ${srcLabel}</span>`;
   }
 
   function closeModal() {
