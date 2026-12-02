@@ -6,8 +6,9 @@
 
 window.OlistDB = (function () {
   const DB_NAME = 'OlistEcommerceDB';
-  const DB_VERSION = 1;
-  const TABLE_NAMES = [
+  const DB_VERSION = 2;
+  const CUSTOM_STORE = '_custom_tables';
+  const BASE_TABLE_NAMES = [
     'customers',
     'sellers',
     'product_category_translation',
@@ -18,6 +19,7 @@ window.OlistDB = (function () {
     'order_reviews',
     'geolocation'
   ];
+  let TABLE_NAMES = [...BASE_TABLE_NAMES];
 
   const SCHEMA = {
     customers: {
@@ -191,11 +193,14 @@ window.OlistDB = (function () {
       const req = indexedDB.open(DB_NAME, DB_VERSION);
       req.onupgradeneeded = (e) => {
         const db = e.target.result;
-        TABLE_NAMES.forEach((t) => {
+        BASE_TABLE_NAMES.forEach((t) => {
           if (!db.objectStoreNames.contains(t)) {
             db.createObjectStore(t, { keyPath: '_pk' });
           }
         });
+        if (!db.objectStoreNames.contains(CUSTOM_STORE)) {
+          db.createObjectStore(CUSTOM_STORE, { keyPath: 'tableName' });
+        }
       };
       req.onsuccess = (e) => resolve(e.target.result);
       req.onerror = (e) => reject(e.target.error || new Error('IndexedDB open failed'));
@@ -221,6 +226,18 @@ window.OlistDB = (function () {
 
   function writeTableToStore(tableName, rows) {
     if (!idb) return Promise.resolve();
+    if (!BASE_TABLE_NAMES.includes(tableName)) {
+      return new Promise((resolve, reject) => {
+        const tx = idb.transaction(CUSTOM_STORE, 'readwrite');
+        tx.objectStore(CUSTOM_STORE).put({
+          tableName,
+          schema: SCHEMA[tableName],
+          rows
+        });
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    }
     return new Promise((resolve, reject) => {
       const tx = idb.transaction(tableName, 'readwrite');
       const store = tx.objectStore(tableName);
@@ -234,6 +251,16 @@ window.OlistDB = (function () {
     });
   }
 
+  function readCustomTablesFromIDB() {
+    if (!idb || !idb.objectStoreNames.contains(CUSTOM_STORE)) return Promise.resolve([]);
+    return new Promise((resolve, reject) => {
+      const tx = idb.transaction(CUSTOM_STORE, 'readonly');
+      const req = tx.objectStore(CUSTOM_STORE).getAll();
+      req.onsuccess = () => resolve(req.result || []);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
   async function init() {
     try {
       idb = await openIndexedDB();
@@ -241,7 +268,7 @@ window.OlistDB = (function () {
       const loaded = {};
       let totalRows = 0;
 
-      for (const name of TABLE_NAMES) {
+      for (const name of BASE_TABLE_NAMES) {
         const rows = await readAllFromStore(name);
         loaded[name] = rows;
         totalRows += rows.length;
@@ -252,6 +279,16 @@ window.OlistDB = (function () {
       } else {
         memoryTables = loaded;
       }
+
+      // Restore user-created SQL tables
+      const customEntries = await readCustomTablesFromIDB();
+      customEntries.forEach((entry) => {
+        if (entry.tableName && entry.schema) {
+          SCHEMA[entry.tableName] = entry.schema;
+          if (!TABLE_NAMES.includes(entry.tableName)) TABLE_NAMES.push(entry.tableName);
+          memoryTables[entry.tableName] = entry.rows || [];
+        }
+      });
     } catch (err) {
       console.warn('IndexedDB unavailable, falling back to in-memory local store:', err);
       storageMode = 'Memory (Session Fallback)';
@@ -263,11 +300,27 @@ window.OlistDB = (function () {
   }
 
   async function resetToSeed(emit = true) {
+    // Remove custom tables on full reset
+    TABLE_NAMES.forEach((t) => {
+      if (!BASE_TABLE_NAMES.includes(t)) {
+        delete SCHEMA[t];
+      }
+    });
+    TABLE_NAMES = [...BASE_TABLE_NAMES];
+
     const seed = window.OlistSeed.generate();
     memoryTables = seed;
     if (idb) {
-      for (const name of TABLE_NAMES) {
+      for (const name of BASE_TABLE_NAMES) {
         await writeTableToStore(name, seed[name] || []);
+      }
+      if (idb.objectStoreNames.contains(CUSTOM_STORE)) {
+        await new Promise((resolve, reject) => {
+          const tx = idb.transaction(CUSTOM_STORE, 'readwrite');
+          tx.objectStore(CUSTOM_STORE).clear();
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+        });
       }
     }
     if (emit) notify({ type: 'reset' });
@@ -421,6 +474,54 @@ window.OlistDB = (function () {
     return coerced.length;
   }
 
+  async function createTable(tableName, schemaDef, ifNotExists = false) {
+    const cleanName = tableName.trim();
+    if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(cleanName)) {
+      throw new Error(`Invalid table name "${cleanName}"`);
+    }
+    if (SCHEMA[cleanName]) {
+      if (ifNotExists) return false;
+      throw new Error(`Table "${cleanName}" already exists`);
+    }
+    SCHEMA[cleanName] = {
+      label: cleanName,
+      pk: schemaDef.pk && schemaDef.pk.length > 0 ? schemaDef.pk : [schemaDef.columns[0].name],
+      fks: schemaDef.fks || [],
+      columns: schemaDef.columns,
+      description: schemaDef.description || 'User-created SQL table',
+      isCustom: true
+    };
+    TABLE_NAMES.push(cleanName);
+    memoryTables[cleanName] = [];
+    await writeTableToStore(cleanName, []);
+    notify({ type: 'create_table', table: cleanName });
+    return true;
+  }
+
+  async function dropTable(tableName, ifExists = false) {
+    const cleanName = tableName.trim();
+    if (!SCHEMA[cleanName]) {
+      if (ifExists) return false;
+      throw new Error(`Unknown table "${cleanName}"`);
+    }
+    if (BASE_TABLE_NAMES.includes(cleanName)) {
+      throw new Error(`Core Olist table "${cleanName}" is protected. You can drop any custom table created with CREATE TABLE.`);
+    }
+    delete SCHEMA[cleanName];
+    delete memoryTables[cleanName];
+    TABLE_NAMES = TABLE_NAMES.filter((t) => t !== cleanName);
+    if (idb && idb.objectStoreNames.contains(CUSTOM_STORE)) {
+      await new Promise((resolve, reject) => {
+        const tx = idb.transaction(CUSTOM_STORE, 'readwrite');
+        tx.objectStore(CUSTOM_STORE).delete(cleanName);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    }
+    notify({ type: 'drop_table', table: cleanName });
+    return true;
+  }
+
   function exportTableCSV(tableName, rowsOverride = null) {
     const rows = rowsOverride || getTable(tableName);
     if (!rows || rows.length === 0) return '';
@@ -466,6 +567,8 @@ window.OlistDB = (function () {
     updateRows,
     deleteRows,
     replaceTable,
+    createTable,
+    dropTable,
     exportTableCSV,
     exportDatabaseJSON
   };

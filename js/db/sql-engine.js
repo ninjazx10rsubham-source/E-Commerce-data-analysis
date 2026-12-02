@@ -317,10 +317,189 @@ window.OlistSQL = (function () {
     return null;
   }
 
+  function stripSqlComments(sql) {
+    return sql
+      .split('\n')
+      .map((line) => {
+        let inQuote = false;
+        let qChar = '';
+        for (let i = 0; i < line.length; i++) {
+          const ch = line[i];
+          if (inQuote) {
+            if (ch === qChar) inQuote = false;
+          } else if (ch === "'" || ch === '"') {
+            inQuote = true;
+            qChar = ch;
+          } else if (ch === '-' && line[i + 1] === '-') {
+            return line.slice(0, i);
+          }
+        }
+        return line;
+      })
+      .join('\n');
+  }
+
+  function splitStatements(sql) {
+    const cleaned = stripSqlComments(sql);
+    const stmts = [];
+    let curr = '';
+    let inQuote = false;
+    let qChar = '';
+    for (let i = 0; i < cleaned.length; i++) {
+      const ch = cleaned[i];
+      if (inQuote) {
+        if (ch === qChar && cleaned[i + 1] === qChar) {
+          curr += ch + ch;
+          i++;
+        } else {
+          if (ch === qChar) inQuote = false;
+          curr += ch;
+        }
+      } else if (ch === "'" || ch === '"') {
+        inQuote = true;
+        qChar = ch;
+        curr += ch;
+      } else if (ch === ';') {
+        if (curr.trim()) stmts.push(curr.trim());
+        curr = '';
+      } else {
+        curr += ch;
+      }
+    }
+    if (curr.trim()) stmts.push(curr.trim());
+    return stmts;
+  }
+
+  function mapSqlType(rawType) {
+    const t = rawType.toUpperCase();
+    if (/INT|DECIMAL|NUMERIC|FLOAT|DOUBLE|REAL|NUMBER/.test(t)) return 'number';
+    if (/DATE|TIME/.test(t)) return 'datetime';
+    return 'string';
+  }
+
+  function parseCreateTable(sql) {
+    const m = sql.match(
+      /^CREATE\s+TABLE\s+(IF\s+NOT\s+EXISTS\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\s*\(([\s\S]+)\)$/i
+    );
+    if (!m) return null;
+
+    const ifNotExists = Boolean(m[1]);
+    const tableName = m[2];
+    const body = m[3];
+    const defs = splitTopLevelCommas(body);
+
+    const columns = [];
+    const pk = [];
+    const fks = [];
+
+    for (const def of defs) {
+      const pkConstraint = def.match(/^(?:CONSTRAINT\s+\S+\s+)?PRIMARY\s+KEY\s*\(([^)]+)\)$/i);
+      if (pkConstraint) {
+        pkConstraint[1]
+          .split(',')
+          .map((c) => c.trim().replace(/[`"]/g, ''))
+          .forEach((c) => {
+            if (!pk.includes(c)) pk.push(c);
+          });
+        continue;
+      }
+
+      const fkConstraint = def.match(
+        /^(?:CONSTRAINT\s+\S+\s+)?FOREIGN\s+KEY\s*\(([^)]+)\)\s+REFERENCES\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\(([^)]+)\)/i
+      );
+      if (fkConstraint) {
+        const col = fkConstraint[1].trim().replace(/[`"]/g, '');
+        const refTable = fkConstraint[2].trim();
+        const refColumn = fkConstraint[3].trim().replace(/[`"]/g, '');
+        fks.push({ column: col, refTable, refColumn });
+        continue;
+      }
+
+      const colMatch = def.match(/^([`"]?[a-zA-Z_][a-zA-Z0-9_]*[`"]?)\s+([a-zA-Z]+(?:\s*\([^)]+\))?)(.*)$/i);
+      if (!colMatch) {
+        throw new Error(`Invalid column definition in CREATE TABLE: "${def}"`);
+      }
+      const colName = colMatch[1].replace(/[`"]/g, '');
+      const dataType = mapSqlType(colMatch[2]);
+      const rest = colMatch[3] || '';
+      const isPk = /\bPRIMARY\s+KEY\b/i.test(rest);
+      if (isPk && !pk.includes(colName)) pk.push(colName);
+
+      columns.push({ name: colName, type: dataType, pk: isPk });
+    }
+
+    if (columns.length === 0) {
+      throw new Error('CREATE TABLE requires at least one column.');
+    }
+    if (pk.length === 0) {
+      pk.push(columns[0].name);
+      columns[0].pk = true;
+    } else {
+      columns.forEach((c) => {
+        if (pk.includes(c.name)) c.pk = true;
+      });
+    }
+    fks.forEach((fk) => {
+      const targetCol = columns.find((c) => c.name === fk.column);
+      if (targetCol) targetCol.fk = `${fk.refTable}.${fk.refColumn}`;
+    });
+
+    return { tableName, ifNotExists, schemaDef: { pk, fks, columns } };
+  }
+
   async function execute(rawSql) {
     const start = performance.now();
-    const sql = rawSql.trim().replace(/;+\s*$/, '');
-    if (!sql) throw new Error('Please enter a SQL query.');
+    const statements = splitStatements(rawSql);
+    if (statements.length === 0) throw new Error('Please enter a SQL query.');
+
+    let lastRes = null;
+    for (const stmt of statements) {
+      lastRes = await executeSingle(stmt, start);
+    }
+    if (statements.length > 1 && lastRes) {
+      lastRes.summary = `${statements.length} statements executed — ${lastRes.summary}`;
+    }
+    return lastRes;
+  }
+
+  async function executeSingle(sql, start) {
+    // 0a. CREATE TABLE
+    if (/^CREATE\s+TABLE\b/i.test(sql)) {
+      const parsed = parseCreateTable(sql);
+      if (!parsed) throw new Error('Invalid CREATE TABLE syntax.');
+      const created = await window.OlistDB.createTable(
+        parsed.tableName,
+        parsed.schemaDef,
+        parsed.ifNotExists
+      );
+      return buildResult(
+        ['table_name', 'columns', 'primary_key', 'status'],
+        [
+          {
+            table_name: parsed.tableName,
+            columns: parsed.schemaDef.columns.length,
+            primary_key: parsed.schemaDef.pk.join(', '),
+            status: created ? 'CREATED' : 'ALREADY EXISTS (SKIPPED)'
+          }
+        ],
+        start,
+        created ? `CREATE TABLE (${parsed.tableName})` : `CREATE TABLE IF NOT EXISTS (${parsed.tableName})`
+      );
+    }
+
+    // 0b. DROP TABLE
+    const dropMatch = sql.match(/^DROP\s+TABLE\s+(IF\s+EXISTS\s+)?([a-zA-Z_][a-zA-Z0-9_]*)$/i);
+    if (dropMatch) {
+      const ifExists = Boolean(dropMatch[1]);
+      const tableName = dropMatch[2];
+      const dropped = await window.OlistDB.dropTable(tableName, ifExists);
+      return buildResult(
+        ['table_name', 'status'],
+        [{ table_name: tableName, status: dropped ? 'DROPPED' : 'NOT FOUND (SKIPPED)' }],
+        start,
+        `DROP TABLE (${tableName})`
+      );
+    }
 
     // 1. SHOW TABLES
     if (/^SHOW\s+TABLES$/i.test(sql)) {

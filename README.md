@@ -38,7 +38,11 @@ brazilian-ecommerce-platform/
 - **9 Normalized Olist Tables**: `customers`, `sellers`, `product_category_translation`, `products`, `orders`, `order_items`, `order_payments`, `order_reviews`, and `geolocation`.
 - **Interactive ER Schema Diagram**: Inspect Primary Keys (`PK`), Foreign Keys (`FK`), data types, and relationships.
 - **Table Browser & CRUD**: Paginated table viewer with PK uniqueness and FK referential integrity enforcement.
-- **Pure JS SQL Console**: Supports `SELECT`, `INNER/LEFT JOIN`, `WHERE` (`=`, `!=`, `>`, `<`, `LIKE`, `IN`, `AND`, `OR`), `GROUP BY`, `COUNT/SUM/AVG/MIN/MAX`, `ORDER BY`, `LIMIT`, `INSERT INTO`, `UPDATE`, `DELETE FROM`, `SHOW TABLES`, and `DESCRIBE`.
+- **Pure JS SQL Console**: Supports `CREATE TABLE`, `DROP TABLE`, `SELECT`, `INNER/LEFT JOIN`, `WHERE` (`=`, `!=`, `>`, `<`, `LIKE`, `IN`, `AND`, `OR`), `GROUP BY`, `COUNT/SUM/AVG/MIN/MAX`, `ORDER BY`, `LIMIT`, `INSERT INTO`, `UPDATE`, `DELETE FROM`, `SHOW TABLES`, and `DESCRIBE`.
+- **MySQL Workbench / XAMPP phpMyAdmin Scripts (`sql/`)**:
+  - `sql/01_schema.sql` — `CREATE DATABASE`, all 9 normalized `CREATE TABLE` statements with `PRIMARY KEY`, `FOREIGN KEY`, `CHECK`, indexes, and 3 BI views (`vw_order_summary`, `vw_category_revenue`, `vw_seller_performance`).
+  - `sql/02_seed_data.sql` — All 1,103 relational `INSERT INTO` rows matching the web storefront.
+  - `sql/03_analysis_queries.sql` — Analytical SQL queries (monthly GMV, category revenue, state SLA %, delivery-vs-rating correlation, payment installments, and RFM CTE).
 - **Kaggle Olist CSV Importer**: Import official Kaggle Olist CSV files locally with automatic table detection.
 
 ### 3. Data Analysis — BI & Visualizations

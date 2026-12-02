@@ -52,6 +52,22 @@ ORDER BY r.review_creation_date DESC
 LIMIT 15;`
     },
     {
+      label: 'CREATE TABLE + INSERT + JOIN Demo',
+      sql: `CREATE TABLE IF NOT EXISTS wishlists (
+  wishlist_id VARCHAR(40) PRIMARY KEY,
+  customer_id VARCHAR(64),
+  product_id VARCHAR(64),
+  priority INT,
+  FOREIGN KEY (customer_id) REFERENCES customers(customer_id)
+);
+INSERT INTO wishlists (wishlist_id, customer_id, product_id, priority)
+VALUES ('wl_01', 'cust_0001_9e3779b1', 'prod_0001_9e3779b1', 1);
+SELECT w.wishlist_id, c.customer_name, c.customer_state, p.title, w.priority
+FROM wishlists w
+JOIN customers c ON w.customer_id = c.customer_id
+JOIN products p ON w.product_id = p.product_id;`
+    },
+    {
       label: 'Show All Tables & Row Counts',
       sql: `SHOW TABLES;`
     }
@@ -94,24 +110,14 @@ LIMIT 15;`
     const stats = window.OlistDB.getStats();
     const selected = schema[state.selectedTable] || schema.orders;
 
-    const tableOrder = [
-      'customers',
-      'orders',
-      'order_items',
-      'products',
-      'product_category_translation',
-      'sellers',
-      'order_payments',
-      'order_reviews',
-      'geolocation'
-    ];
+    const tableOrder = window.OlistDB.getTableNames();
 
     container.innerHTML = `
       <div class="grid grid-cols-1 xl:grid-cols-12 gap-5">
         <div class="xl:col-span-8 er-canvas surface-card p-5">
           <div class="flex flex-wrap items-center justify-between gap-2 mb-4">
             <div>
-              <h3 class="text-base font-bold text-slate-900">Entity-Relationship Schema (9 Normalized Olist Tables)</h3>
+              <h3 class="text-base font-bold text-slate-900">Entity-Relationship Schema (${tableOrder.length} Normalized Tables)</h3>
               <p class="text-xs text-slate-500">Click any table node to inspect Primary Keys (PK), Foreign Keys (FK), and referential links</p>
             </div>
             <div class="flex items-center gap-2 text-[11px]">
@@ -431,6 +437,7 @@ LIMIT 15;`
 
           <div class="surface-card p-4 text-xs text-slate-600 space-y-1.5">
             <div class="font-bold text-slate-800">Supported SQL Grammar</div>
+            <p><code class="font-mono text-emerald-700">CREATE TABLE</code> / <code class="font-mono text-emerald-700">DROP TABLE</code> (with PK &amp; FK)</p>
             <p><code class="font-mono text-emerald-700">SELECT</code> cols, aggregates (<code class="font-mono">COUNT, SUM, AVG, MIN, MAX</code>), <code class="font-mono">AS</code></p>
             <p><code class="font-mono text-emerald-700">INNER / LEFT JOIN</code> chained across Olist tables</p>
             <p><code class="font-mono text-emerald-700">WHERE</code> (<code class="font-mono">=, !=, &gt;, &lt;, LIKE, IN, AND, OR</code>)</p>
@@ -575,12 +582,25 @@ LIMIT 15;`
           </div>
 
           <div class="space-y-2">
+            <button onclick="DbmsUI.exportMySQLDump()" class="w-full py-2.5 px-4 bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold rounded-xl transition">
+              🐬 Export Live MySQL Database (.sql)
+            </button>
             <button onclick="DbmsUI.exportDatabaseJSON()" class="w-full py-2.5 px-4 border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-semibold rounded-xl transition">
               ⬇ Export Entire Database Snapshot (.json)
             </button>
             <button onclick="DbmsUI.confirmResetSeed()" class="w-full py-2.5 px-4 bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 text-xs font-semibold rounded-xl transition">
               ↺ Reset to Preloaded Olist Sample Dataset
             </button>
+          </div>
+
+          <div class="p-3 rounded-xl bg-blue-50 border border-blue-200 text-[11px] text-blue-900 space-y-1">
+            <div class="font-bold">Run in MySQL Workbench / XAMPP phpMyAdmin</div>
+            <div>Ready-made SQL scripts in <code class="font-mono">sql/</code>:</div>
+            <div class="flex flex-wrap gap-2 pt-1 font-mono">
+              <a href="sql/01_schema.sql" download class="underline hover:text-blue-700">01_schema.sql</a>
+              <a href="sql/02_seed_data.sql" download class="underline hover:text-blue-700">02_seed_data.sql</a>
+              <a href="sql/03_analysis_queries.sql" download class="underline hover:text-blue-700">03_analysis_queries.sql</a>
+            </div>
           </div>
 
           <div class="text-[11px] text-slate-500 pt-2 border-t border-slate-100">
@@ -691,6 +711,47 @@ LIMIT 15;`
     exportDatabaseJSON: () => {
       const json = window.OlistDB.exportDatabaseJSON();
       downloadFile('olist_local_db_snapshot.json', json, 'application/json;charset=utf-8;');
+    },
+    exportMySQLDump: () => {
+      const sqlVal = (v) => {
+        if (v === null || v === undefined || v === '') return 'NULL';
+        if (typeof v === 'number') return String(v);
+        return "'" + String(v).replace(/\\/g, '\\\\').replace(/'/g, "''") + "'";
+      };
+      const lines = [
+        '-- Live MySQL Dump exported from Mercado Brasil Local DB',
+        'CREATE DATABASE IF NOT EXISTS olist_ecommerce;',
+        'USE olist_ecommerce;',
+        ''
+      ];
+      const tables = window.OlistDB.getTableNames();
+      tables.forEach((t) => {
+        const schema = window.OlistDB.getSchema(t);
+        const rows = window.OlistDB.getTable(t);
+        const colDefs = schema.columns.map((c) => {
+          const sqlType =
+            c.type === 'number'
+              ? 'DECIMAL(12,2)'
+              : c.type === 'datetime'
+                ? 'DATETIME'
+                : 'VARCHAR(255)';
+          return `  ${c.name} ${sqlType}`;
+        });
+        if (schema.pk && schema.pk.length) {
+          colDefs.push(`  PRIMARY KEY (${schema.pk.join(', ')})`);
+        }
+        lines.push(`DROP TABLE IF EXISTS ${t};`);
+        lines.push(`CREATE TABLE ${t} (\n${colDefs.join(',\n')}\n) ENGINE=InnoDB;`);
+        if (rows.length > 0) {
+          const cols = Object.keys(rows[0]);
+          const vals = rows
+            .map((r) => '(' + cols.map((c) => sqlVal(r[c])).join(', ') + ')')
+            .join(',\n  ');
+          lines.push(`INSERT INTO ${t} (${cols.join(', ')}) VALUES\n  ${vals};`);
+        }
+        lines.push('');
+      });
+      downloadFile('olist_live_mysql_dump.sql', lines.join('\n'), 'text/sql;charset=utf-8;');
     },
     confirmResetSeed: async () => {
       await window.OlistDB.resetToSeed();
